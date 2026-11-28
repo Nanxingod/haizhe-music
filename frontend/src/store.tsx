@@ -81,12 +81,13 @@ const initialState: PlayerState = {
   playToken: 0,
   allSongs: [],
   shufflePrevId: null,
+  nextUpId: null,
 };
 
 /** 换歌通用重置：切换 currentSong 时统一处理进度 / 音效 / 音轨 / playToken / 回退记录。
  *  音轨·移调·小黄人是"针对这首歌"的临时设置——新歌通常没有分离缓存（伴奏会 404），恢复原曲最稳妥。 */
 function switchTo(state: PlayerState, song: Song | null, extra: Partial<PlayerState> = {}): PlayerState {
-  return {
+  const next: PlayerState = {
     ...state,
     currentSong: song,
     currentTime: 0,
@@ -95,6 +96,22 @@ function switchTo(state: PlayerState, song: Song | null, extra: Partial<PlayerSt
     shufflePrevId: null,
     ...extra,
   };
+  return { ...next, nextUpId: nextIdFor(next) };
+}
+
+/** 提前算下一首：shuffle 在切歌时就抽好，保证预取与 NEXT 一致 */
+function nextIdFor(state: PlayerState): string | null {
+  const cur = state.currentSong;
+  if (!cur) return null;
+  if (state.playMode === 'repeat-one') return cur.id;
+  if (state.playMode === 'shuffle') {
+    const pool = shufflePool(state);
+    return pool.length ? randomFrom(pool, cur.id).id : null;
+  }
+  const pool = state.playlist;
+  if (!pool.length) return null;
+  const idx = pool.findIndex((s: Song) => s.id === cur.id);
+  return pool[(idx + 1) % pool.length]?.id ?? null;
 }
 
 /** shuffle 随机池：优先整曲库（跨歌手/搜索子集随机），全库未加载完成时退化为当前列表 */
@@ -139,18 +156,25 @@ function reducer(state: PlayerState, action: Action): PlayerState {
       return { ...state, chipmunk: !state.chipmunk };
     case 'SET_STEM':
       return { ...state, stem: action.stem };
-    case 'SET_ALL_SONGS':
+    case 'SET_ALL_SONGS': {
       // 只为 shuffle 提供全库随机池，不改当前播放上下文
-      return { ...state, allSongs: action.songs };
-    case 'SET_MODE':
-      return { ...state, playMode: action.mode, shufflePrevId: null };
+      const ns = { ...state, allSongs: action.songs };
+      return { ...ns, nextUpId: nextIdFor(ns) };
+    }
+    case 'SET_MODE': {
+      const ns = { ...state, playMode: action.mode, shufflePrevId: null };
+      return { ...ns, nextUpId: nextIdFor(ns) };
+    }
     case 'NEXT': {
       if (!state.currentSong) return state;
       // shuffle：从整曲库随机（而非当前歌手/搜索子集），并记住当前歌，给 PREV 留一首回退空间
       if (state.playMode === 'shuffle') {
         const pool = shufflePool(state);
         if (pool.length === 0) return state;
-        return switchTo(state, randomFrom(pool, state.currentSong.id), { shufflePrevId: state.currentSong.id });
+        const queued = state.nextUpId ? pool.find((s: Song) => s.id === state.nextUpId) : undefined;
+        const target = queued && queued.id !== state.currentSong.id
+          ? queued : randomFrom(pool, state.currentSong.id);
+        return switchTo(state, target, { shufflePrevId: state.currentSong.id });
       }
       if (state.playlist.length === 0) return state;
       const idx = state.playlist.findIndex((s: Song) => s.id === state.currentSong!.id);

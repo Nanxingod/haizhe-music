@@ -55,7 +55,8 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from pathlib import Path
 
-import scanner  # MUSIC_DIR 运行时可切换，所有路径必须动态取
+import scanner
+import cache_paths  # MUSIC_DIR 运行时可切换，所有路径必须动态取
 
 CONFIG_PATH = Path(__file__).parent / "config.json"
 
@@ -733,7 +734,7 @@ def _assemble(song_id: str, title: str, artist: str, items: list[dict],
 # ══════════════════════════════════════════════════════════════════
 
 def relinks_dir() -> Path:
-    return scanner.MUSIC_DIR / REL_DIR_NAME
+    return cache_paths.sub(REL_DIR_NAME)
 
 
 def artist_relinks_dir() -> Path:

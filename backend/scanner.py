@@ -41,8 +41,26 @@ if _VENDOR.is_dir():
 
 MUSIC_DIR = _load_music_dir()
 
-# 封面缩略图缓存目录
-COVER_CACHE_DIR = Path(__file__).parent / "cache" / "covers"
+# 封面缩略图缓存目录：<音乐目录>/海蜇缓存/封面
+_LEGACY_COVER_DIR = Path(__file__).parent / "cache" / "covers"
+
+
+def _cover_dir() -> Path:
+    return MUSIC_DIR / "海蜇缓存" / "封面"
+
+
+def _init_cover_dir() -> Path:
+    d = _cover_dir()
+    if not d.exists() and _LEGACY_COVER_DIR.exists():
+        try:
+            d.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(_LEGACY_COVER_DIR, d)
+        except OSError:
+            pass
+    return d
+
+
+COVER_CACHE_DIR = _init_cover_dir()
 
 
 def set_music_dir(new_dir: str) -> tuple[bool, str]:
@@ -64,7 +82,9 @@ def set_music_dir(new_dir: str) -> tuple[bool, str]:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
     except Exception as e:
         return False, f"写入配置失败: {e}"
+    global COVER_CACHE_DIR
     MUSIC_DIR = p
+    COVER_CACHE_DIR = _cover_dir()
     # 目录变了，元数据缓存全部失效
     try:
         if SCAN_CACHE_PATH.exists():

@@ -79,6 +79,39 @@ def refresh_dir() -> str:
     return _dir_source
 
 
+def migrate_legacy(target: Path | None = None) -> dict:
+    """把旧 backend/vendor 的依赖搬到标准 deps 目录。
+
+    同盘 os.replace 基本瞬间完成；跨盘回退 shutil.move（会复制，慢）。
+    冲突项保留在旧目录，不覆盖；只搬依赖，不动任何音乐/缓存。
+    """
+    dest_root = Path(target or DEPS_DIR)
+    if not LEGACY_DIR.is_dir():
+        return {"ok": True, "moved": 0, "skipped": 0, "reason": "没有旧目录"}
+    dest_root.mkdir(parents=True, exist_ok=True)
+    moved = 0
+    skipped = 0
+    for child in list(LEGACY_DIR.iterdir()):
+        dest = dest_root / child.name
+        if dest.exists():
+            skipped += 1
+            continue
+        try:
+            os.replace(child, dest)
+        except OSError:
+            try:
+                shutil.move(str(child), str(dest))
+            except Exception:
+                skipped += 1
+                continue
+        moved += 1
+    try:
+        LEGACY_DIR.rmdir()
+    except OSError:
+        pass
+    return {"ok": True, "moved": moved, "skipped": skipped, "target": str(dest_root)}
+
+
 def _init_dir() -> None:
     global DEPS_DIR, _dir_source
     DEPS_DIR, _dir_source = resolve_deps_dir()
@@ -445,11 +478,11 @@ def status() -> dict:
 
 def _cache_targets() -> dict:
     """target → (显示名, 路径函数)。惰性 import：deps 要在没有 fastapi 时也能当 CLI 用。"""
-    import scanner
+    import scanner, cache_paths
     out = {
         "covers": ("封面缩略图", lambda: scanner.COVER_CACHE_DIR),
-        "melody": ("旋律缓存", lambda: scanner.MUSIC_DIR / "旋律"),
-        "insights": ("曲库画像缓存", lambda: scanner.MUSIC_DIR / "曲库分析"),
+        "melody": ("旋律缓存", lambda: cache_paths.sub("旋律")),
+        "insights": ("曲库画像缓存", lambda: cache_paths.sub("曲库分析")),
     }
     try:
         import separator

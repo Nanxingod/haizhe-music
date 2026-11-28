@@ -20,6 +20,7 @@ const ArtistSongsPage = lazy(() => import('./pages/ArtistSongsPage').then(m => (
 const SearchPage = lazy(() => import('./pages/SearchPage').then(m => ({ default: m.SearchPage })));
 const LibraryPage = lazy(() => import('./pages/LibraryPage').then(m => ({ default: m.LibraryPage })));
 const InsightsPage = lazy(() => import('./pages/InsightsPage').then(m => ({ default: m.InsightsPage })));
+const BandPage = lazy(() => import('./pages/BandPage').then(m => ({ default: m.BandPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })));
 
 // ⚡ V12.5: 启动时立即应用背景样式（含 follow 模式 / 对比度 / 模糊）
@@ -132,6 +133,7 @@ export default function App() {
                 <Route path="/recent" element={<LibraryPage kind="recent" />} />
                 <Route path="/playlist/:id" element={<LibraryPage kind="playlist" />} />
                 <Route path="/insights" element={<InsightsPage />} />
+                <Route path="/band" element={<BandPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
               </Routes>
               </Suspense>

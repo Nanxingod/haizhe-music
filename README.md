@@ -31,6 +31,7 @@
 | 🎚 高质量分离 | 选「高质量」且模型未下载时，按钮直接变成「下载高质量模型（102MB）」，下完即用 |
 | 🔎 拼音搜索 | 歌名/歌手支持全拼与首字母（`zjl` → 周杰伦、`qt` → 晴天） |
 | 🧠 音乐画像 | 曲库风格饼图 / 偏好标签 / 常听歌手 / 「可能想听」推荐（DeepSeek 分批打标，增量缓存） |
+| 🎼 乐手团 | **基础班**：任意歌可看、**不需要分离**（人声用混音估计），人声逐音符 + 8 频段音符块 + 段落条 + 右侧歌词断句 + 随封面取色的氛围光；**进阶班**：4 轨分离后，人声/贝斯逐音符、鼓拆三件、其他拆三段（四轨压成 MP3 192k，约 20MB/首） |
 | 🎧 系统媒体控制 | 耳机线控 / 键盘媒体键控制播放；Win 音量条显示「正在播放」（封面+进度） |
 | 🎼 旋律 | 底栏「旋律」按钮 → 音高走向图（piano-roll + A4 音名），跟随播放滚动并高亮当前歌词 |
 | 🎨 皮肤 | 默认 / 海洋 / 森林三套，换的是主题色·弹层底色·按键·选中态，不只是背景图 |
@@ -128,7 +129,7 @@
 ```
 启动扫描：
   遍历 MP3 → mutagen.ID3 读取 APIC 帧 → Pillow 缩放到 150×150
-  → JPEG 存入 backend/cache/covers/{song_id}.jpg
+  → JPEG 存入 <音乐目录>/海蜇缓存/封面/{song_id}.jpg
 
 运行时：
   列表请求 /api/cover/{id}?size=150 → FileResponse 直接读磁盘 → <5ms
@@ -204,7 +205,7 @@ Electron IPC 架构：
 点击分离 → POST /api/stems/{id}/separate?quality=standard|hq
         → 后端起后台线程（全局串行，防 GPU OOM）
         → 前端 2s 轮询进度
-        → 产出 <音乐目录>/人声分离/<歌曲文件名>_C|_G/{vocals,instrumental}.flac
+        → 产出 <音乐目录>/海蜇缓存/人声分离/<歌曲文件名>_C|_G/{vocals,instrumental}.flac
         → 播放时 /api/stream/{id}?stem=vocals|instrumental 直出 FLAC 音轨
 ```
 
@@ -216,8 +217,8 @@ Electron IPC 架构：
 
 | 触发 | 维度 | 接口 | 缓存位置 |
 |---|---|---|---|
-| 双击底栏**歌名** | 这首歌 | `GET /api/relinks/{song_id}` | `<音乐目录>/相关视频/<原文件名>.json` |
-| 双击底栏**歌手名** | 这位歌手 | `GET /api/artist-relinks?name=` | `<音乐目录>/相关视频/歌手/<歌手名>.json` |
+| 双击底栏**歌名** | 这首歌 | `GET /api/relinks/{song_id}` | `<音乐目录>/海蜇缓存/相关视频/<原文件名>.json` |
+| 双击底栏**歌手名** | 这位歌手 | `GET /api/artist-relinks?name=` | `<音乐目录>/海蜇缓存/相关视频/歌手/<歌手名>.json` |
 
 ```
 双击（歌名 / 歌手名）
@@ -259,7 +260,7 @@ Electron IPC 架构：
 **缓存是持久化的**（因为搜索真实花钱，而这些结果时效性很弱）：
 
 ```
-<音乐目录>/相关视频/<歌曲文件名>.json
+<音乐目录>/海蜇缓存/相关视频/<歌曲文件名>.json
 ```
 
 面板标题下会显示「搜索于 10-30 14:10 · 本地缓存」，点右上角刷新图标才会重搜（会重新消耗额度）。
@@ -343,14 +344,14 @@ html[data-skin="ocean"] {
 ```
 
 **必须先有人声轨**。实测对混音直接跑基频检测会锁定贝斯（《晴天》中位 82Hz，
-和人声轨一致性只有 37%），所以只吃 `<音乐目录>/人声分离/<歌>_C|G/vocals.flac`。
+和人声轨一致性只有 37%），所以只吃 `<音乐目录>/海蜇缓存/人声分离/<歌>_C|G/vocals.flac`。
 没分离过的歌会提示「这首歌还没有分离过人声」。
 
 音高检测：**CREPE**（torchcrepe，GPU）优先，失败退 **librosa.pyin**。
 实测 4 分 48 秒的歌：CREPE/GPU **23 秒**，pyin **140 秒**，所以 CREPE 是主力。
 
 输出：音符序列（起止/MIDI/音名如 `A4`/音分偏差）+ 按 LRC 逐行分组。
-缓存在 `<音乐目录>/旋律/<原文件名>.json`，第二次 0.4 秒。
+缓存在 `<音乐目录>/海蜇缓存/旋律/<原文件名>.json`，第二次 0.4 秒。
 
 ### 9. 歌手简介
 
@@ -358,7 +359,7 @@ html[data-skin="ocean"] {
 
 ```
 GET /api/artist-info?name=周杰伦
-  内存 LRU(8 条) → <音乐目录>/歌手简介/<歌手>.json → 网易云接口
+  内存 LRU(8 条) → <音乐目录>/海蜇缓存/歌手简介/<歌手>.json → 网易云接口
     ① api/search/get?s=...&type=100   搜歌手 → id / 头像 / 粉丝数
     ② api/v1/artist/<id>              → briefDesc 中文简介 + 作品数
 ```
@@ -401,7 +402,7 @@ music-player/
 │   ├── config.example.json    # 配置示例（config.json 首次运行生成，不入库）
 │   ├── requirements.txt       # 必需依赖
 │   ├── requirements-optional.txt  # 可选功能依赖（旋律 / 分离）
-│   └── tests/                 # pytest（34 例：解析 / 搜索 / 歌单 / 画像容错 / 依赖路径）
+│   └── tests/                 # pytest（40 例：解析 / 搜索 / 歌单 / 画像容错 / 依赖路径 / 四轨模型 / 音域边界）
 │
 ├── frontend/
 │   ├── src/
@@ -410,6 +411,7 @@ music-player/
 │   │   ├── store.tsx          # 播放器状态管理 (useReducer + Context)
 │   │   ├── libraryStore.tsx   # 收藏 / 歌单状态（跨页面同步）
 │   │   ├── fx.ts              # 音效引擎（倍速 / 升降 KEY / 小黄人）
+│   │   ├── bandStage.ts       # 乐手团：解码 + FFT + 频段能量块
 │   │   ├── pipLock.ts         # 桌面歌词锁定状态同步
 │   │   ├── api.ts             # 后端 API 调用
 │   │   ├── types.ts           # TypeScript 类型定义
@@ -430,6 +432,7 @@ music-player/
 │   │       ├── ArtistSongsPage.tsx # 歌手歌曲
 │   │       ├── LibraryPage.tsx     # 我喜欢 / 最近播放 / 歌单
 │   │       ├── InsightsPage.tsx    # 音乐画像
+│   │       ├── BandPage.tsx        # 乐手团（夜间草坪舞台）
 │   │       ├── SearchPage.tsx      # 搜索页
 │   │       └── SettingsPage.tsx    # 设置（曲库/组件/歌词/皮肤/背景/字体）
 │   └── public/bg/{main,sidebar,player}/   # 默认背景图
@@ -521,7 +524,8 @@ cd frontend && npm install
 | 功能 | 依赖 | 体积 |
 |---|---|---|
 | 旋律（音高走向图） | `librosa`（`torchcrepe` 为加速项） | 约 150MB（不含 torch） |
-| 人声 / 伴奏分离 | `torch` + `audio-separator` | 约 2.5GB（CPU 版约 200MB） |
+| 人声 / 伴奏分离 | `torch` + `audio-separator` | 约 2.5GB（CPU 版约 200MB）；FLAC 母带可另存/覆盖为 320k MP3，也可重分离 FLAC 恢复双版本 |
+| 四轨分离（鼓/贝斯/其他/人声） | Demucs v4 ft 权重 | 约 320MB（首次分离时自动下载）；结果 192k MP3，约 20MB/首 |
 | 桌面模式（Electron） | `electron`（npm） | 约 120MB；只影响桌面壳，不装也能用浏览器版 |
 
 **一个入口，两边一致**。界面按钮和命令行都走同一个安装器：
@@ -554,11 +558,16 @@ python backend/deps.py dir D:\Haizhe\deps    # 写入 config.json，重启后端
 **GPU 加速**（NVIDIA，高质量模型约 30-60 秒/首；CPU 需 20-40 分钟）：
 按上面 `--cuda` 安装即可。已经装错的，重新执行一次 `install ... --cuda` 会覆盖。
 
+**四轨（Demucs v4 ft）**：效果 → 音轨 → 选「4 轨」，首次会下载约 320MB 权重。
+产出 `drums / bass / other / vocals`，外加合成的 `instrumental`（三者相加）。
+GPU 上 2–3 分钟的歌约 30–50 秒；CPU 约 10–20 分钟。
+权重来自 Meta 的 CDN，配置 yaml 由程序自己生成（不依赖 GitHub 连通性）。
+
 **高质量模型（BS PolarFormer 102MB）**：在「效果 → 音轨」选「高质量」时，
 若模型未下载，按钮会变成「下载高质量模型」，点一下即可（内置脚本，幂等）。
 命令行等价：`python backend/setup_stem_models.py`。
 
-分离结果持久化在 `<音乐目录>/人声分离/<文件名>_C|G/`，随曲库迁移。
+分离结果持久化在 `<音乐目录>/海蜇缓存/人声分离/<文件名>_C|G/`，随曲库迁移。
 
 ### 4.1 磁盘占用：什么在 C 盘，什么在 D 盘
 
@@ -567,10 +576,10 @@ python backend/deps.py dir D:\Haizhe\deps    # 写入 config.json，重启后端
 | 位置 | 典型大小 | 说明 |
 |---|---|---|
 | `%APPDATA%\haizhe-music` | 约 100MB | Electron 缓存（Cache / Code Cache / GPUCache），可再生 |
-| `%LOCALAPPDATA%\Haizhe\deps` | 0 ~ 2.6GB | **只有点「安装」才会出现**；可用下面的配置改到 D 盘 |
-| `<项目>\backend\vendor` | 历史遗留，最大 7GB | 老版本 `pip --target` 装的，可删（删了相关功能会要求重装） |
-| `<项目>\backend\cache` | 约 800MB | 高质量分离模型（771MB）+ 封面缩略图 |
-| `<音乐目录>\人声分离` 等 | 随使用增长 | 分离结果 / 旋律 / 画像，跟着曲库走 |
+| `D:\Haizhe\deps`（可配置） | 约 7.1GB | 功能组件（torch/audio-separator 等），**不在源码树** |
+| `D:\Haizhe\models`（可配置） | 约 1.2GB | 高质量/四轨分离模型 |
+| `<音乐目录>\海蜇缓存` | 随使用增长 | 分离结果 / 旋律 / 画像 / 封面缩略图，跟着曲库走 |
+| `<项目>\backend\vendor` | 旧版位置 | 已迁移；新机器不再使用，存在时后端仍兼容 |
 
 想彻底不让依赖落 C 盘：
 
@@ -578,8 +587,12 @@ python backend/deps.py dir D:\Haizhe\deps    # 写入 config.json，重启后端
 python backend/deps.py dir D:\Haizhe\deps    # 写进 config.json，重启后端生效
 ```
 
-> 只有 `deps_dir` 指向的位置会收到 pip 安装的包；`backend/vendor` 是历史目录，
-> 存在时仍会优先生效（不强制迁移）。
+> 只有 `deps_dir` 指向的位置会收到 pip 安装的包。旧版 `backend/vendor`
+> 可用 `python backend/migrate_storage.py` 一次性搬到标准目录（不会动歌曲/缓存）。
+> 本机已迁到 `D:\Haizhe\deps`，因此设置页不再出现「旧版组件目录」。
+
+模型目录由 `models_dir` 控制（默认 `<deps 的父目录>/models`），
+封面缩略图在 `<音乐目录>/海蜇缓存/封面`；两者都不属于可清理缓存。
 
 ---
 
@@ -610,6 +623,7 @@ npm install --registry=https://registry.npmmirror.com
 | 歌手简介空白 | 少数歌手（如陈粒）官方就是空的；配了 DeepSeek key 会用 AI 补一段并标注 |
 | 旋律/分离提示缺组件 | 设置 → 🧩 功能组件 → 安装（见第 4 节） |
 | 有 N 卡但分离很慢 | 装成了 CPU 版 torch：设置 → 功能组件 顶部会显示「当前是 CPU 版」，重装选 CUDA 版 |
+| 想单独听/去掉鼓或贝斯 | 效果 → 音轨 → 选「4 轨」分离一次，之后可切「鼓组/贝斯/其他/人声」 |
 | 想给依赖换个盘 | `python backend/deps.py dir D:\Haizhe\deps`，重启后端 |
 
 ---
@@ -621,7 +635,7 @@ npm install --registry=https://registry.npmmirror.com
 
 - **只上传歌名与歌手**，不上传音频、不上传文件路径
 - 曲库按 **45 首/批** 分批分析：740 首约 17 批、3–4 分钟，进度实时可见
-- 标签按歌曲 id **增量缓存**在 `<音乐目录>/曲库分析/标签.json`，
+- 标签按歌曲 id **增量缓存**在 `<音乐目录>/海蜇缓存/曲库分析/标签.json`，
   新增歌曲只补跑增量；分析中断也不会白跑（每批落盘一次）
 - 「可能想听」= 口味画像 + 随机场景主题 → 8 首候选 → **逐条到网易云校验**，
   曲库里已有的歌会被过滤；点「换一批」换主题重生成

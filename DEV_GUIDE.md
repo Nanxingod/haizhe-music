@@ -33,7 +33,7 @@ frontend/   17 个 .ts/.tsx + 1 个 index.css      ≈ 140 KB
 electron/    1 个 main.js + preload + lyrics.html ≈ 15 KB
 ```
 
-源码本身很小，真正大的是 `node_modules/`（~650MB）和 `release/`（打包产物 ~360MB），以及 `backend/vendor/`（人声分离依赖，按需安装，~3GB）。
+源码本身很小，真正大的是 `node_modules/`（~650MB）和 `release/`（打包产物 ~360MB），以及标准依赖目录 `D://Haizhe//deps`（人声分离依赖，~7GB，已不在源码树）。
 
 ### 推荐阅读顺序
 
@@ -86,9 +86,9 @@ electron/    1 个 main.js + preload + lyrics.html ≈ 15 KB
 | 后端端口 | 8765 | `backend/main.py` 末尾 `uvicorn.run(..., port=8765)` |
 | 前端端口 | 5173 | Vite 默认，`vite.config.ts` 里配 proxy |
 | 音乐目录 | 运行时可切换 | `backend/config.json` 的 `music_dir` |
-| 封面缓存 | `backend/cache/covers/` | `scanner.COVER_CACHE_DIR` |
-| 分离模型 | `backend/cache/stem_models/` | `separator.MODEL_DIR` |
-| 分离结果 | `<音乐目录>/人声分离/` | `separator.stems_dir()`（动态函数） |
+| 封面缓存 | `<音乐目录>/海蜇缓存/封面/` | `scanner.COVER_CACHE_DIR` |
+| 分离模型 | `<models_dir>/`（默认 `<deps>/../models`） | `separator.MODEL_DIR` |
+| 分离结果 | `<音乐目录>/海蜇缓存/人声分离/` | `separator.stems_dir()`（动态函数） |
 
 ### 1.3 启动时序（桌面版）
 
@@ -282,10 +282,10 @@ def _extract_and_cache_cover(filepath, song_id) -> bool:
 
 这是 V12 新增的第二个相对独立的子系统，依赖可选（装了才有）。
 
-**依赖装在 `backend/vendor/`**
+**依赖装在标准 deps 目录（旧 `backend/vendor` 已迁移）**
 
 ```python
-_VENDOR = Path(__file__).parent / "vendor"
+_VENDOR = deps.DEPS_DIR if deps.DEPS_DIR.is_dir() else (Path(__file__).parent / "vendor")
 if _VENDOR.exists() and str(_VENDOR) not in sys.path:
     sys.path.insert(0, str(_VENDOR))
 ```
@@ -306,7 +306,7 @@ MODELS = {
 **输出目录命名（V12.7 改过）**
 
 ```
-<音乐目录>/人声分离/<原歌曲文件名>_C/     ← 标准档
+<音乐目录>/海蜇缓存/人声分离/<原歌曲文件名>_C/     ← 标准档
                   ├── vocals.flac
                   ├── instrumental.flac
                   └── meta.json          {song_id, filepath, quality, gpu}
@@ -325,7 +325,7 @@ def _rebuild_index():
 
 **为什么结果放在音乐目录里而不是 backend/cache**
 
-放在 `<音乐目录>/人声分离/` 与曲库同处：换机、备份曲库时分离结果跟着走，不会白算一遍。代价是这个目录会被扫描器看到——不过 `scan_all()` 只扫顶层 `*.mp3`，子目录不会被误认成歌曲。
+放在 `<音乐目录>/海蜇缓存/人声分离/` 与曲库同处：换机、备份曲库时分离结果跟着走，不会白算一遍。代价是这个目录会被扫描器看到——不过 `scan_all()` 只扫顶层 `*.mp3`，子目录不会被误认成歌曲。
 
 **任务状态机**
 
@@ -449,7 +449,8 @@ CUDA 版只在 `download.pytorch.org/whl/cu126`。而一条 pip 命令不能同�
 打包版（`sys.frozen`）里 `-c` 不可用，直接跳过并说明原因。
 
 **可选依赖解耦**：`backend/deps.py` 把 torch / torchcrepe 这类重型包装到
-`%LOCALAPPDATA%\Haizhe\deps`，**不进源码树**；老机器的 `backend/vendor` 仍然优先生效（不强制迁移）。
+`<deps_dir>`，**不进源码树**；旧 `backend/vendor` 由 `migrate_storage.py`
+一次性搬过去（同盘 os.replace，不复制）。模型用 `models_dir`，默认 `<deps>/../models`。
 启动只做**能力探测**（`importlib.util.find_spec`，不执行包，避免 import torch 的 2 秒开销），
 缺什么就在设置页置灰；点「安装」走后台线程跑 pip（清华镜像），逐行读 stdout 做实时进度。
 **缺组件时怎么办**：业务接口不会 500，而是返回结构化状态——
@@ -480,7 +481,7 @@ CUDA 版只在 `download.pytorch.org/whl/cu126`。而一条 pip 命令不能同�
 
 **拼音搜索**：`scanner._PY_INDEX` 存每首歌的（歌名全拼、歌名首字母、歌手全拼、歌手首字母）。
 索引在 `scan_all()` 结束时预建（740 首约 0.2s），避免第一次搜索卡顿。
-`pypinyin` 装在 `backend/vendor`，scanner 顶部自己把 vendor 加进 sys.path；
+`pypinyin` 装在 deps 目录（旧版是 backend/vendor），scanner 走 deps.ensure_path；
 import 失败时 `_pinyin_of` 返回空串 → 自动退化为纯中文搜索，不影响启动。
 单字母查询不做拼音匹配（否则 `z` 会命中一大片）。
 
@@ -619,7 +620,7 @@ log 系数从 5 提到 7。AI 提示词也明确写了权重：相关性 40% / �
 |---|---|---|---|
 | 任务态 | `_jobs`（内存） | 最多 4 个并发任务 | 任务结束即删 |
 | 内存 LRU | `_mem`（OrderedDict） | **6 条** | 30 分钟 TTL / 被挤出 |
-| 磁盘 | `<音乐目录>/相关视频/<原文件名>.json` | 不限 | **不自动过期**，靠刷新按钮 |
+| 磁盘 | `<音乐目录>/海蜇缓存/相关视频/<原文件名>.json` | 不限 | **不自动过期**，靠刷新按钮 |
 
 ```python
 _mem[song_id] = dict(data, _ts=time.time())
@@ -699,7 +700,7 @@ api/v1/artist/<id>                        → briefDesc / alias / musicSize / al
 
 **缓存**
 
-按歌手名直接命名文件（`<音乐目录>/歌手简介/<歌手>.json`），**不需要索引**——
+按歌手名直接命名文件（`<音乐目录>/海蜇缓存/歌手简介/<歌手>.json`），**不需要索引**——
 key 本身就是歌手名，这点比 relinks 简单（那边 key 是 song_id，落盘名是歌曲文件名，才需要建索引）。
 简介几乎不变，所以磁盘不自动过期；查不到的只做 10 分钟内存负缓存，不落盘。
 
@@ -733,7 +734,7 @@ key 本身就是歌手名，这点比 relinks 简单（那边 key 是 song_id，
 **按句对齐**：LRC 是逐行时间戳，所以每行取 `[本行起点, 下一行起点)` 区间内的音符。
 要做到全民K歌那种逐字高亮，需要强制对齐（WhisperX/MFA），成本高一个量级，暂不做。
 
-缓存 `<音乐目录>/旋律/<原文件名>.json`（只存音符，不存原始 f0 曲线——后者一首歌
+缓存 `<音乐目录>/海蜇缓存/旋律/<原文件名>.json`（只存音符，不存原始 f0 曲线——后者一首歌
 两万多个浮点，没必要）。
 
 ---
@@ -794,7 +795,7 @@ key 本身就是歌手名，这点比 relinks 简单（那边 key 是 song_id，
 **分批 + 增量缓存**
 
 ```
-读 <音乐目录>/曲库分析/标签.json  →  只挑没有标签的歌
+读 <音乐目录>/海蜇缓存/曲库分析/标签.json  →  只挑没有标签的歌
    → 每 45 首一个请求（序号|歌名|歌手，不带路径/音频）
    → 解析成 {song_id: [标签]} → 立即原子写盘
 ```
@@ -825,6 +826,467 @@ LLM 会一本正经编出不存在的歌。流程是：
 
 **前端**：`InsightsPage.tsx` 只负责展示与轮询（3 秒一次，离开页面就停），
 饼图用 SVG `stroke-dasharray` 手写，不引图表库。
+
+---
+
+### 2.y 乐手团 `frontend/src/bandStage.ts` + `pages/BandPage.tsx`
+
+把伴奏拆成 8 个频段声部，画成 DAW 卷帘舞台。**全部在前端做**，理由有三个：
+
+1. 后端解码 FLAC 需要 soundfile/librosa（又是 150MB+），而浏览器的
+   `decodeAudioData` 原生支持 mp3/flac；
+2. 音频本来就在 `<audio>` 里播，直接读 `audioRef.current.currentTime` 天然同步；
+3. 分析只依赖 numpy 级别的数学，不需要服务端算力。
+
+**管线**
+
+```
+<audio> 的流 (/api/stream?id&stem=instrumental)
+  → fetch → decodeAudioData → 下混单声道 → 降采样到 ~22kHz
+  → 短时傅里叶（WIN=2048, hop=sr/25，自写 radix-2 FFT）
+  → 9 个边界切 8 个频段 → 每频段能量包络
+  → 各自 p50/p95 归一化 → 阈值 0.35 → 合并成块
+  → 画布：背景 / 轨道 / 块 / 播放头
+```
+
+**坑 1：频段顺序和显示顺序相反**
+
+`BAND_EDGES` 是低频→高频（20…11k），`BAND_LANES` 是高频→低频（鼓组放最下）。
+第一版直接 `env[b]` 对应 `BAND_LANES[b]`，结果标签整体错位——画面上写着“拨弦”，
+实际是 120–250Hz。必须 `env[lanes - 1 - b]`。改完先看每条轨的块是否和听感对得上。
+
+**坑 2：每个频段必须独立归一化**
+
+低频能量绝对值比高频高 1–2 个数量级。用同一个阈值会让鼓组常亮、铃鼓全黑。
+按各自 p50/p95 拉平后，8 条轨才都有动态。
+
+**坑 3：不合并就是虚线**
+
+颤音/衰减会让能量在阈值上下反复跳，逐帧切块会得到一堆 1–2 帧的碎点。
+现在的做法：容忍 3 帧（0.12s）空隙，块尾取最后一个活跃帧，最短 0.12s。
+
+**画布约定**
+
+- 用 `ResizeObserver` + `devicePixelRatio`（上限 2）重设尺寸，否则高分屏糊
+- 每帧只画窗口内（14 秒）的块；全部块约 700–800 个，直接遍历也够快
+- 播放头固定在 30% 位置，时间窗跟着 `currentTime` 滚动
+- 角色是 canvas 手绘（原创），没有图片资源，所以换色/换造型只改代码
+
+**音源降级**：`/api/stems/{id}.status === "ready"` 才用伴奏，
+否则退回原曲并在页面标注。人声在中高频有大量能量，不分离会让 5–8 条轨一起亮。
+
+**当前局限**：频段不等于乐器，块也不等于音符。要做出原视频那种“逐音符”，
+需要 MIDI 转录（basic-pitch）或 Demucs 四轨；届时只换 `bandStage.ts` 的数据源，
+`BandPage` 的绘制不用动。
+
+---
+
+### 2.y.1 乐手团：基础班 / 进阶班（V15.8）
+
+V15.6 只有「8 条能量轨」，没有音高与段落。V15.8 把数据模型拆成
+**轨道类型**：`band`（能量块）/ `notes`（逐音符）/ `hits`（打击点）。
+
+```
+BandAnalysis = {
+  mode: 'basic' | 'advanced',
+  lanes: [{ key, label, kind, weight, color, plant }],
+  envelopes: Float32Array[],   // 按 lanes 对齐
+  blocks:    BandBlock[][],    // band / hits
+  notes:     { vocals: NoteEvent[], bass: NoteEvent[] },
+  sections:  [{ start, dur, label }],
+}
+```
+
+**基础班**：伴奏（或原曲）跑 8 频段；人声取 `melody.get()` 的音符
+（需要人声轨，没分离就没有这一行，UI 明确标注「频段（人声未分离）」）。
+
+**进阶班**：4 轨分别解码；人声/贝斯取音符，鼓用 3 个频段
+（30–120 / 150–2500 / 5–11k）拆底鼓/军鼓/镲，其他拆 3 段。
+
+**音高怎么画**：同一轨内取 min/max MIDI，块高 = 行高 / 音域跨度，
+纵轴越高音越高；每 12 个半音画一条八度参考线。人声的方块额外加
+亮白外框（用户要求，和伴奏块区分）。
+
+**贝斯为什么不用 CREPE**：CREPE 为人声训练，贝斯轨只有 19% 有效帧、
+96 个音；pyin 准但要 60 秒；YIN + 能量门限 1.9 秒、299 个音、C1–D#3。
+所以 `melody.stem_notes()` 对 bass 单独走 YIN，其余仍走 CREPE。
+
+**段落**：没有用结构分析模型，按 1 秒粒度的响度做平滑 + 相邻差，
+取 85 分位以上的局部峰，最少间隔 10 秒、最多 11 段。标签保持中性
+（段 1/2/3…），不猜「主歌/副歌」。
+
+**换歌竞态**：四轨状态必须和 song id 绑定（`stemInfo = {id, mode}`）。
+只存 `mode` 时，换歌那一帧还会拿着上一首的 `4` 去拉新歌的四轨，直接 404。
+
+---
+
+### 2.y.2 频段音高与连续性（V15.9）
+
+**为什么频段不能直接当音高**：一个频段里同时有很多频率。要看音高，
+必须在频段内找**局部峰**、插值出频率、再跨帧跟踪。V15.9 的做法：
+
+```
+每帧 FFT
+  → 频段内找局部极大（> 本帧最大值的 22%）
+  → 抛物线插值（用左右两个 bin 修正频率）
+  → f → MIDI：69 + 12·log2(f/440)
+  → 跨帧跟踪：±0.6 半音内匹配，断 4 帧收尾，最多保留 2 条峰
+  → 输出音符（t/d/midi/v）
+```
+
+只对 60–2000Hz 的 6 个频段开音高；20–60Hz 是底鼓/轰鸣、4k 以上是气声/镲片，
+硬标音高只会产生垃圾。**这是峰值估计，不是转录**：和弦会有多峰，
+噪声段会倍频出错，页面必须写明。
+
+**连续性**（解决「停一会动一会」）：
+
+- 包络 3 帧滑动平均，归一化用 p40/p95（不是 p50）
+- 双阈值：`ON=0.30` 起块，`OFF=0.12` 续命，低于 OFF 超过 5 帧（0.2s）才收尾
+- 渲染：<0.12s 画 3px 薄线；>1.2s 或整轨活跃率 >65% 画 6px 薄底线
+- **不要画整行横向渐变**：它会让持续声部变成一面墙（V15.8 踩过）
+
+**歌词断句**：直接用 `melody` 返回的 LRC 行（t/end/text），
+顶部条显示区间、第几句、句内进度和当前歌词；不额外做对齐模型。
+
+---
+
+### 2.y.3 统一视觉语言 + 混音人声（V15.10）
+
+**每类轨道只允许一种主形态**（之前药丸块 + 细线 + 底线混在一起）：
+
+| 轨道 | 形态 |
+|---|---|
+| notes（人声/贝斯） | 带外框的音符块（piano roll） |
+| band（频段/织体） | 2px 半透明能量底线 + 连续音高轮廓 |
+| hits（鼓件） | 底线上的打击点刻度 |
+
+音高轮廓：按时间/音高邻近把峰分成 1–2 条轨迹（允许重叠，gap ≥ -1.0），
+主轨迹 2px、次轨迹 1.2px 淡色；**纵向按当前窗口音域自适应**（最少 7 个半音、
+居中），窗口内少于 3 个音或音域 < 2 半音就不画，避免出现像分隔线的横杠。
+
+**HPS**：每个峰用 `|X(f)| + |X(2f)|/2 + |X(3f)|/3 + |X(4f)|/4` 打分，
+再抑制更强音的整数倍泛音。代价很低，能明显减少八度错误。
+
+**混音人声**：没有分离轨时，`/api/melody/{id}?mix=1` 直接在原曲上跑 CREPE，
+缓存 `<base>_mix.json`，返回 `source:"mix"`。5:35 的歌约 25 秒。
+UI 标注「人声（混音估计）」，因为会被乐器干扰，不假装是干净人声。
+
+**歌词**：`melody.lines` → 右侧歌词卡；`now >= t - 0.3` 就切到下一句，
+`‹ ›` 调 `audio.currentTime` 跳句。
+
+---
+
+### 2.y.4 内存与持久化（审计结论）
+
+**前端常驻内存**
+
+| 对象 | 生命周期 | 上限 |
+|---|---|---|
+| `bandStage.cache` | 跨页面保留（快速回看） | **LRU 4 条**，一条 5 分钟歌约 300KB |
+| `pending` | 分析中 Promise | 完成即删（finally） |
+| canvas RAF | 页面挂载期 | 卸载时 `cancelAnimationFrame` |
+| AudioContext | 应用级 | 单例，不反复创建 |
+
+不要把 `cache` 改成无限 Map：包络是 `Float32Array`，切歌会一直涨。
+
+**后端**
+
+- `separator._tasks`：已完成任务只保留最近 64 条（`_set` 里裁剪）
+- `separator.reset_index()`：**切换音乐目录必须调用**，否则 `_song_dirs`
+  还指向旧曲库（旧版本注释写了重建、实际没做，属于真实 bug）
+- 流式读取用 `with open`，Range 请求结束句柄自动关闭
+- `melody._jobs` 目前是空表（历史字段），不构成泄漏
+
+**落盘位置（全部不在 CWD）**
+
+| 路径 | 内容 | 量级 |
+|---|---|---|
+| `<音乐目录>/海蜇缓存/人声分离/` | 2/4 轨 FLAC + meta | 4 轨约 100MB/首 |
+| `<音乐目录>/海蜇缓存/旋律/` | 人声/mix/贝斯音符 JSON | 50–300KB/首 |
+| `<音乐目录>/海蜇缓存/相关视频/` | B站/抖音检索缓存 | 每首 < 20KB |
+| `<音乐目录>/海蜇缓存/歌手简介/`、`曲库分析/` | JSON | KB 级 |
+| `<models_dir>/` | Demucs + PolarFormer 权重 | 约 1.2GB |
+| `海蜇缓存/封面/`、`backend/cache/bg/` | 封面缩略图、背景图 | 随曲库 |
+
+4 轨分离结果目前**没有自动淘汰**；需要时用 `DELETE /api/stems/{id}`，
+或在设置里换曲库前手动清理。这是有意为之：重新分离要 1 分钟，不适合偷偷删。
+
+---
+
+### 2.y.19 运行时重资产路径（V15.23）
+
+- 依赖：`deps.DEPS_DIR`（env > config.deps_dir > `%LOCALAPPDATA%`）
+- 模型：`runtime_paths.models_dir()`（env > config.models_dir > `<deps>/../models`）
+- 封面：`scanner.COVER_CACHE_DIR = <音乐目录>/海蜇缓存/封面`
+- 旧 `backend/vendor` / `backend/cache/stem_models` 已迁移；`migrate_storage.py` 可重复执行
+- 不要在 separator/setup 里硬编码项目内 vendor；`_VENDOR = deps.DEPS_DIR`
+- 迁移动目录用 `os.replace`（同盘），跨盘回退 `shutil.move`
+
+---
+
+### 2.y.18 进阶班缓存指纹（V15.22）
+
+- 四轨会重分离，`songId+mode` 不够；`/api/stems/{id}` 返回 `sig`
+- `BandAnalysis.sig` 写入磁盘；内存缓存也要比对，不能只查磁盘
+- 版本升到 2，旧 v1 自动重算
+- 进阶班等待四轨时轮询 60 秒 + 手动「重新检测」
+
+并发/幂等：cache tmp 带 pid+线程、迁移加锁、分离中禁清缓存、
+decode 60s 超时。
+
+---
+
+### 2.y.17 缓存总览（V15.21）
+
+- 后端 `GET /api/cache/overview`：遍历 7 类缓存，返回 size/count/最近文件
+- `POST /api/cache/clear?kind=`：只删可再生缓存；stems 走 `delete_stems` 保索引一致
+- 前端设置页「缓存总览」：每类可展开、刷新、清理
+- 迁移后如果应用一直开着，内存里的旧路径可能没刷新；点刷新或重启
+
+---
+
+### 2.y.15 统一缓存根（V15.20）
+
+`backend/cache_paths.py`：`<音乐目录>/海蜇缓存/<子目录>`。
+启动时 `migrate_all()` 把旧顶层目录一次性 `os.replace` 进来；
+`sub()` 惰性迁移，改不动（文件被占用）就返回旧路径，不阻塞播放。
+
+新增模块一律用 `cache_paths.sub("名字")`，不要再写
+`scanner.MUSIC_DIR / "名字"`。`deps._cache_targets()` 也要跟着改。
+
+### 2.y.16 进阶班预取（V15.20）
+
+- 分析结果约 200KB，两种班都缓存
+- 基础班直接预取下一首
+- 进阶班先 `getStems(next)`：只有 **mode=4 且 ready** 才预分析
+- **绝不自动分离四轨**；需要确认的只有分离这一步
+
+---
+
+### 2.y.13 分离模型的本地校验（V15.19）
+
+`audio-separator` 只看文件是否存在，但 MDX23C 还会用 MD5 去
+`mdx_model_data.json` 查参数；MD5 不匹配就会重下（GitHub 被墙 → 超时）。
+
+- `_model_valid()`：MDX23C 系列校验 MD5；BS/PolarFormer 只查文件
+- `resolve_model()`：standard 无效 → 本地 HQ → roformer
+- 不要盲目相信“文件存在”，也不要让它在后台重下
+
+### 2.y.14 基础班缓存与预取（V15.19）
+
+- 包络是 Float32；直接 JSON 几 MB。量化 uint8 + base64 → 约 246KB/首
+- `<音乐目录>/海蜇缓存/乐手团/<song_id>_<mode>.json`，GET 命中直接重建
+- `nextUpId` 在 `switchTo` 时算好（shuffle 用 randomFrom 预抽），
+  NEXT 优先消费它；这样预取和实际播放一致
+- BandPage 只在 basic + 播放中 + 有 nextSong 时预取；advanced 手动
+
+---
+
+### 2.y.12 裁剪 restore 的层级（V15.18.1）
+
+`ctx.save()` 在轨循环顶部、`ctx.restore()` 必须在**三个内容分支之外**：
+
+```
+save(); clip();
+if (isNotes) {...}
+else if (isHits) {...}
+else {...}
+restore();          // ✅ 这里
+strokeSeparator();
+```
+
+如果把 restore 写进 `else`，主唱（isNotes）不会恢复 clip，
+后面的轨和标签全部被裁掉——本次真实 bug。
+
+---
+
+### 2.y.11 频段轨的裁剪、音域与平滑（V15.18）
+
+**防串区三件套**
+
+1. 每轨 `save → rect(x0,top,w,h) → clip`，轨末 `restore`（忘记 restore 会只显示第一轨）
+2. 块 y `clamp(top+2, top+h-2-nh)`
+3. 轨底 1px 分隔线（alpha 0.07）
+
+音域用 5%–95% 分位，不要 min/max：离群音会把范围拉宽，块全挤在顶部。
+
+**平滑自适应**
+
+- `pitchGeom` 在 data 变化时算一次：轨迹分组、取最长 2 条，稳定不切换
+- 每帧目标音域取当前 section 的 10%–90% 分位
+- `smoothRanges` 逐帧 `+= (target-current)*0.10`，段边界滑过去（约 10 帧）
+- 换歌时清空 smoothRanges
+
+横向是时间，纵向是**本轨相对音高**；不同轨之间不共享音高轴。
+
+---
+
+### 2.y.10 播放器进度条也要走 RAF（V15.17）
+
+`store.currentTime` 是给文字/业务用的，被节流到 **500ms**；
+直接拿它画进度条就是 2Hz 跳格。
+
+正确做法（PlayerBar）：
+
+- 原生 range 轨道设为透明，保留交互
+- 叠一层 `smoothFillRef` 的 div，RAF 里读 `audio.currentTime / duration`
+  直接写 `style.width`，不触发 React 重渲染
+- 歌词条同理；不要放会「每句瞬移」的装饰段
+
+---
+
+### 2.y.9 歌词读条为什么不能走 state（V15.16）
+
+- 页面的 `now` 是每 200ms 从 RAF 里 `setNow` 一次，用来驱动文字/句子切换
+- 如果读条宽度也用它 + CSS transition，每 200ms 过渡被重置 → 视觉抽搐
+- 正确做法：在同一个 RAF 循环里直接 `ref.current.style.width = pct`
+- 读条用**全曲连续进度**（t/duration），不要按单句算：
+  单句每 2–5 秒归零一次，看起来就像一直在跳
+- 当前句的区间用条内一段淡色 div 标出来，文字仍然提前 0.3s 切
+
+---
+
+### 2.y.8 歌词来源（V15.15）
+
+**不要**只从 `melody.lines` 取歌词：旋律依赖人声轨与 librosa，
+失败时 lines 为空，但 LRC 仍然可用。
+
+```
+/api/lyrics/{id} 优先（纯 LRC）
+      ↓ 404 / 空
+melody.lines 兜底
+```
+
+无歌词时界面显示「这首歌没有歌词文件」；首句之前显示「下一句 · 时间 文本」。
+`buildLyrics()` 统一 `time/t` 两种字段并补 `end`。
+
+---
+
+### 2.y.7 分离音质状态机（V15.14）
+
+```
+none → FLAC → FLAC+320副本 → 320only
+          ↑        ↓ 删FLAC     │
+          └── force 重分离 ──────┘
+```
+
+关键实现：
+
+- `start_separation(force=True)` 且**同轨数** → 复用目录，只覆盖 FLAC；
+  换轨数（2↔4）才删除旧缓存
+- 复用时分离器写到 `<dir>_reuse_tmp`，成功后只 `replace()` FLAC/meta 回原目录。
+  原因：audio-separator 会清空 output_dir，直接用原目录会删掉 MP3 副本
+- 失败只删临时目录；用户已有的 MP3 不受影响
+- `delete_variant(kind=flac|mp3)` 只删一个版本；都删空才清索引
+- `stems_path()` 必须认 `.320.mp3/.256.mp3/.192.mp3`：否则“另存后删母带”
+  会让状态变 `none`、播放器 404
+- `cache_info()` 的早退分支也要返回完整字段，否则 `/api/stems/{id}` 500
+- 四轨固定 192k，`transcode_stems()` 对 mode=4 直接拒绝
+
+`list_ready()` 按 song_id 去重（FLAC 优先），避免历史多目录产生重复条目。
+
+---
+
+### 2.y.6 320k 另存 / 覆盖 / 试听（V15.13）
+
+两轨 FLAC 是母带；设置页可按需生成 MP3：
+
+- `POST /api/stems/{id}/transcode` body `{bitrate:"320k", mode:"copy"|"replace"}`
+  - copy → `vocals.320.mp3`，保留 FLAC（体积变大，仅用于 A/B）
+  - replace → `vocals.mp3` + 删 FLAC（并删掉旧的 320 副本）
+- `GET /api/stems/{id}/preview?stem=vocals` → 走 `preview_path()`，支持 Range
+- 没有 FLAC 母带时拒绝：从 192k 升 320k 只是重新编码，不会恢复细节
+
+码率是 CBR 目标值（bps），**不是按比例缩放**；体积 ≈ 码率 × 时长。
+192k 在 16kHz 以上切得更多，但本项目分析只到 11kHz，不影响判断。
+
+`list_ready()` 必须同时认 `.flac/.mp3`，否则压缩后缓存会从设置页消失。
+Python 3.9 下类型标注用 `Optional[Path]`，不能用 `Path | None`。
+
+---
+
+### 2.y.5 基础班氛围层（V15.12）
+
+只做「氛围」，不参与数据编码：
+
+1. 封面缩略图画到 8×8 canvas，取平均 RGB → HSL 色相；灰度/低饱和封面退回 id 哈希
+2. 页面两团 radial-gradient（主色 + 互补色，透明度 0x22/0x1c）
+3. 画布天空同色相染色（38%/30% 饱和，避免抢数据）
+4. 舞台边框 `box-shadow` 随 `rmsAt()` 呼吸（每 200ms 一次，不额外开 RAF）
+5. 16 个漂浮尘点，透明度跟随响度
+6. 「氛围」开关存 `localStorage.haizhe-band-ambient`
+
+**不要**每帧对封面做 `ctx.filter=blur()`：贵且会拖慢 5fps 的 DOM 更新。
+取色只在换歌时做一次；光晕用 CSS/box-shadow，不用 canvas 全屏重绘。
+
+---
+
+### 2.z 四轨分离 `backend/separator.py`（Demucs v4 ft）
+
+两轨（人声/伴奏）之外的第二档，产出 `drums / bass / other / vocals`。
+
+**模型文件不是一组，是两个东西**
+
+```
+4 个权重   f7e0c4bc-ba3fe64a.th …（各 80MB，Meta CDN，可直连）
+1 个 bag   htdemucs_ft.yaml（GitHub release 上，国内常连不上）
+```
+
+yaml 内容只有一行模型签名列表（`models: [f7e0c4bc, …]`），
+所以程序**自己生成**，只从 CDN 下权重。
+
+⚠️ **不要写 `weights: [1,1,1,1]`**：`BagOfModels` 期望「每个模型一组、
+每组长度=源数」的二维表，写成一维会在 `len(int)` 崩。省略即自动均权。
+
+**audio-separator 0.18 的两个行为**
+
+- `download_model_files()` 对每个文件先 `download_file_if_not_exists`，
+  本地已存在就跳过 —— 所以预置好 4 个 `.th` + yaml 后完全不联网
+- 传 `.yaml` 作为 model 名时，`model_path.endswith(".yaml")` 会让它直接
+  用这个 yaml 当 model_data；`DemucsSeparator` 再用
+  `get_demucs_model(name=文件名, repo=模型目录)` 找 bag
+
+**两个真实兼容坑（都写成幂等运行时补丁）**
+
+| 问题 | 现象 | 修法 |
+|---|---|---|
+| Python 3.9 + `match source_length:` | `SyntaxError`，3.10 以下直接不能 import | 改成 if/elif（3.10+ 跳过） |
+| torch ≥ 2.6 默认 `weights_only=True` | `Weights only load failed` | `states.py` 里显式 `weights_only=False` |
+
+补丁函数是 `_ensure_demucs_compat()`，每次分离前跑一遍，
+vendor 重装后会自动重新打。
+
+**输出与伴奏（V15.12 起压成 MP3 192k）**
+
+四轨 FLAC 一首约 100MB，太大；分离完成后统一用 ffmpeg
+`-codec:a libmp3lame -b:a 192k` 转成 MP3 再删 FLAC：
+
+- 《A.I.N.Y.》3:47：100.5MB → 26.0MB
+- 《Alone》2:41：18.5MB
+
+`stems_path()` 同时认 `.flac/.mp3`；流式按后缀给 `audio/mpeg` 或 `audio/flac`。
+老缓存用 `POST /api/stems/{id}/compact` 幂等压缩；两轨人声/伴奏仍是 FLAC。
+
+Demucs 输出名形如 `xxx_(Drums)_htdemucs_ft.flac`，按 `(drums)/(bass)/(other)/(vocals)`
+映射改名为 `drums.flac` 等。播放器只认单文件，所以再合成伴奏：
+
+```bash
+ffmpeg -i drums -i bass -i other -filter_complex amix=inputs=3:normalize=0 ...
+```
+
+`normalize=0` 必须加，否则 ffmpeg 会按输入数把音量压掉一半。
+
+**目录与缓存**
+
+- 后缀 `_C4`/`_G4`，与两轨的 `_C`/`_G` 区分
+- 换轨数会**替换**旧缓存：两份同时存在会让 song_id→目录 的索引产生歧义
+- 失败时删掉半成品目录，否则下次 `_new_dir_for` 会一直追加 `_4_2/_4_3`
+
+**乐手团怎么用**
+
+`BandAnalysis` 现在带 `mode` 与 `lanes`：两轨模式是 8 条频段轨（BAND_LANES），
+四轨模式是 4 条真实 stem（STEM_LANES）。页面按 `lanes.length` 自适应行高、
+块高、头像大小；四轨时额外留一条夜空带，避免第一行的高亮把月亮/栅栏染色。
 
 ---
 
@@ -1367,7 +1829,7 @@ curl -s -r 0-1023 -o /dev/null -w "%{http_code}\n" \
 
 ### 8.5 人声分离（V12）
 
-- **结果存哪**：选了 `<音乐目录>/人声分离/`。理由是换机/备份曲库时跟着走；代价是要靠 `meta.json` 建 song_id 索引。
+- **结果存哪**：选了 `<音乐目录>/海蜇缓存/人声分离/`。理由是换机/备份曲库时跟着走；代价是要靠 `meta.json` 建 song_id 索引。
 - **为什么同一时刻只跑一个任务**：GPU 显存有限，并发会 OOM。
 - **为什么 hq 需要额外脚本**：模型不在官方注册表 + 用了原库不认识的 PoPE 编码。
 
@@ -1442,7 +1904,7 @@ __fxEngine.debug
 | 启动后 0 首歌 | ① `backend/config.json` 的 `music_dir` 对不对 ② 目录里有没有顶层 `.mp3` ③ 后端日志有无 `启动完成，N 首歌就绪` |
 | 有歌无封面 | `backend/cache/covers/` 是否有对应 jpg；MP3 是否真有 APIC 帧 |
 | 端口被占 | `netstat -ano \| findstr 8765` → 手动 taskkill，或重启 Electron（会自动清场） |
-| 效果面板提示"需要安装 audio-separator" | `backend/vendor/` 是否存在；没有就 `pip install audio-separator --target backend/vendor` |
+| 效果面板提示"需要安装 audio-separator" | deps 目录是否可用；设置页点安装，或 `python backend/deps.py install stems` |
 | 高质量分离失败 | 先跑 `python backend/setup_stem_models.py`；确认有 NVIDIA GPU + CUDA 版 torch |
 | 打包版 `/api` 全挂 | 已知问题：`file://` 下相对路径失效，等 PyInstaller + electron-builder 链路打通 |
 

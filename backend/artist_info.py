@@ -28,6 +28,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 import scanner
+import cache_paths
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -56,7 +57,7 @@ def _safe_name(name: str) -> str:
 
 
 def cache_dir() -> Path:
-    return scanner.MUSIC_DIR / DIR_NAME
+    return cache_paths.sub(DIR_NAME)
 
 
 def _get_json(url: str, timeout: int = 10):

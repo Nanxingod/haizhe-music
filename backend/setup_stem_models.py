@@ -23,8 +23,10 @@ import urllib.request
 from pathlib import Path
 
 BACKEND = Path(__file__).parent
-VENDOR = BACKEND / "vendor"
-MODEL_DIR = BACKEND / "cache" / "stem_models"
+import deps
+import runtime_paths
+VENDOR = deps.DEPS_DIR
+MODEL_DIR = runtime_paths.models_dir()
 
 # ── 模型源（GitHub release，ZFTurbo/Music-Source-Separation-Training v1.0.20）──
 MODEL_NAME = "model_bs_polarformer_float16"

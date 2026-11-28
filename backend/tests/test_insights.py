@@ -42,8 +42,8 @@ def test_all_batches_failed_writes_nothing(music_dir, monkeypatch):
     job = insights.job()
     assert job["running"] is False
     assert "全部失败" in job["error"]
-    assert not (music_dir / "曲库分析" / "标签.json").exists()
-    assert not (music_dir / "曲库分析" / "画像.json").exists()
+    assert not (music_dir / "海蜇缓存" / "曲库分析" / "标签.json").exists()
+    assert not (music_dir / "海蜇缓存" / "曲库分析" / "画像.json").exists()
 
 
 def test_partial_failure_keeps_only_successful_batch(music_dir, monkeypatch):
@@ -60,10 +60,10 @@ def test_partial_failure_keeps_only_successful_batch(music_dir, monkeypatch):
     insights._run(_songs(90), 0)
 
     import json
-    labels = json.loads((music_dir / "曲库分析" / "标签.json").read_text(encoding="utf-8"))
+    labels = json.loads((music_dir / "海蜇缓存" / "曲库分析" / "标签.json").read_text(encoding="utf-8"))
     assert len(labels["labels"]) == 45
 
-    profile = json.loads((music_dir / "曲库分析" / "画像.json").read_text(encoding="utf-8"))
+    profile = json.loads((music_dir / "海蜇缓存" / "曲库分析" / "画像.json").read_text(encoding="utf-8"))
     assert profile["stats"]["labeled"] == 45
     assert profile["stats"]["unlabeled"] == 45
 

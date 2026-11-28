@@ -33,7 +33,10 @@ export interface SearchResult {
   songs: Song[];
 }
 
-export type Stem = 'original' | 'vocals' | 'instrumental';
+export type Stem = 'original' | 'vocals' | 'instrumental' | 'drums' | 'bass' | 'other';
+
+/** 分离轨数：2=人声/伴奏，4=鼓/贝斯/其他/人声（Demucs） */
+export type StemMode = '2' | '4';
 
 /** 分离质量：standard=MDX23C(CPU快) / hq=BS PolarFormer(最新，需GPU+setup脚本) */
 export type StemQuality = 'standard' | 'hq';
@@ -47,14 +50,33 @@ export interface StemStatus {
   missing?: string[];
   /** 高质量模型（PolarFormer 102MB）是否已下载；false 时点 hq 会失败 */
   hq_ready?: boolean;
-  quality?: StemQuality | null;
+  /** Demucs 四轨模型（约 320MB）是否已下载 */
+  four_ready?: boolean;
+  quality?: StemQuality | 'demucs' | null;
+  /** 已缓存结果的轨数 */
+  mode?: StemMode | null;
+  /** 实际可用的音轨文件（四轨时为 drums/bass/other/vocals/instrumental） */
+  stems?: string[];
+  /** 缓存体积（MB）与格式 */
+  size_mb?: number;
+  format?: 'flac' | 'mp3' | null;
+  /** 是否还有 320k 另存副本（FLAC + MP3 共存） */
+  has_preview?: boolean;
+  /** 分离结果指纹：四轨重分离后用于让进阶班缓存失效 */
+  sig?: string | null;
+  /** 当前阶段（下载模型 / 分离中 …） */
+  stage?: string;
   error?: string | null;
 }
 
 export interface StemItem {
   song_id: string;
   size_mb: number;
-  quality?: StemQuality;
+  mode?: StemMode;
+  quality?: StemQuality | 'demucs';
+  format?: 'flac' | 'mp3' | null;
+  bitrate?: string | null;
+  has_preview?: boolean;
 }
 
 /** V13: 相关视频检索（现场版 / 翻唱 / MV） */
@@ -146,6 +168,8 @@ export interface PlayerState {
   allSongs: Song[];
   /** V13: shuffle 模式下记住"上一首"，PREV 回退到它（一首回退空间，再往上是随机） */
   shufflePrevId: string | null;
+  /** V15.19: 预取用——当前歌的下一首（shuffle 也提前定好，保证可预知） */
+  nextUpId: string | null;
 }
 
 /** V14: 旋律（人声轨音高提取） */
@@ -181,6 +205,8 @@ export interface MelodyData {
   fps?: number;
   notes: MelodyNote[];
   lines: MelodyLine[];
+  /** vocals=人声轨；mix=原曲混音估计 */
+  source?: 'vocals' | 'mix';
   took_ms?: number;
   cached: boolean;
   has_vocals: boolean;

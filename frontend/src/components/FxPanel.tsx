@@ -7,7 +7,7 @@ import { createPortal } from 'react-dom';
 import { usePlayer } from '../store';
 import { api } from '../api';
 import { DepsMissing } from './DepsMissing';
-import type { Stem, StemStatus, StemQuality } from '../types';
+import type { Stem, StemStatus, StemQuality, StemMode } from '../types';
 
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
@@ -23,6 +23,8 @@ export function FxPanel({ onClose, anchorRef }: {
   const [hqJob, setHqJob] = useState<{ running: boolean; done: boolean; ok: boolean; error: string; log: string[] } | null>(null);
   const [quality, setQuality] = useState<StemQuality>('standard');
   const qualityTouchedRef = useRef(false); // 用户手动选过质量后不再自动切换
+  const [mode, setMode] = useState<StemMode>('2');   // 2=人声/伴奏，4=鼓/贝斯/其他/人声
+  const modeTouchedRef = useRef(false);              // 用户手动选过轨数后不再跟随缓存
   const panelRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<CSSProperties | null>(null);
 
@@ -61,12 +63,16 @@ export function FxPanel({ onClose, anchorRef }: {
   // 轮询当前歌的分离状态（面板打开期间，2s 一次）
   useEffect(() => {
     if (!currentSong) return;
+    modeTouchedRef.current = false;
     let cancelled = false;
     const tick = async () => {
       try {
         const s = await api.getStems(currentSong.id);
         if (cancelled) return;
         setStemStatus(s);
+        if (!modeTouchedRef.current && s.status === 'ready' && (s.mode === '2' || s.mode === '4')) {
+          setMode(s.mode);
+        }
         // 首次拿到 GPU 状态时设定默认质量：有 GPU 直接选高质量（效果好且快）
         if (!qualityTouchedRef.current) {
           setQuality(prev => (prev === 'standard' && s.gpu && s.status === 'none') ? 'hq' : prev);
@@ -94,12 +100,14 @@ export function FxPanel({ onClose, anchorRef }: {
   const setRate = useCallback((rate: number) => dispatch({ type: 'SET_RATE', rate }), [dispatch]);
   const setPitch = useCallback((n: number) => dispatch({ type: 'SET_PITCH', semitones: n }), [dispatch]);
 
-  const startSeparation = async (q: StemQuality = quality) => {
+  const startSeparation = async (q: StemQuality = quality, force = false) => {
     if (!currentSong || busy) return;
     setBusy(true);
     try {
-      await api.separateStems(currentSong.id, q);
-      setStemStatus(prev => prev ? { ...prev, status: 'processing', progress: prev.progress || 2, quality: q } : prev);
+      await api.separateStems(currentSong.id, q, mode, force);
+      setStemStatus(prev => (prev
+        ? { ...prev, status: 'processing', progress: prev.progress || 2, quality: q, mode }
+        : prev));
     } catch (e) {
       setStemStatus(prev => prev ? { ...prev, status: 'error', error: String((e as Error).message || e) } : prev);
     } finally {
@@ -133,6 +141,35 @@ export function FxPanel({ onClose, anchorRef }: {
   const chooseStem = (s: Stem) => {
     if (s !== 'original' && stemStatus?.status !== 'ready') return;
     dispatch({ type: 'SET_STEM', stem: s });
+  };
+
+  const compactStems = async () => {
+    if (!currentSong) return;
+    setBusy(true);
+    try {
+      const r = await api.compactStems(currentSong.id);
+      if (!r.ok) throw new Error(r.reason || '压缩失败');
+      const st = await api.getStems(currentSong.id);
+      setStemStatus(st);
+    } catch (e) {
+      window.alert(String((e as Error).message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeStems = async () => {
+    if (!currentSong) return;
+    if (!window.confirm('清除这首歌的分离缓存？音轨会切回原唱，需要时可重新分离。')) return;
+    dispatch({ type: 'SET_STEM', stem: 'original' });
+    setBusy(true);
+    try {
+      await api.deleteStems(currentSong.id);
+      const st = await api.getStems(currentSong.id);
+      setStemStatus(st);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const stemBtn = (s: Stem, label: string) => {
@@ -230,10 +267,40 @@ export function FxPanel({ onClose, anchorRef }: {
           <span className="text-xs text-[var(--accent)]">{stemStatus.progress ?? 0}%</span>
         )}
       </div>
-      <div className="flex gap-1.5 mb-3">
+      {/* 轨数选择：两轨够用；四轨能单独听/去掉某件乐器 */}
+      {stemStatus?.available && stemStatus.status !== 'processing' && (
+        <div className="flex gap-1.5 mb-2">
+          {([['2', '2 轨 · 人声/伴奏'], ['4', '4 轨 · 鼓/贝斯/其他/人声']] as const).map(([m, label]) => (
+            <button key={m}
+              onClick={() => { modeTouchedRef.current = true; setMode(m); }}
+              className={`flex-1 py-1.5 rounded-lg text-[11px] transition-colors ${
+                mode === m ? 'bg-white/15 text-white/85' : 'text-white/35 hover:text-white/60 hover:bg-white/8'}`}>
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <div className={
+        stemStatus?.mode === '4' && stemStatus.status === 'ready'
+          ? 'grid grid-cols-3 gap-1.5 mb-3'
+          : 'flex gap-1.5 mb-3'
+      }>
         {stemBtn('original', '原唱')}
-        {stemBtn('vocals', '人声')}
-        {stemBtn('instrumental', '伴奏')}
+        {stemStatus?.mode === '4' && stemStatus.status === 'ready' ? (
+          <>
+            {stemBtn('vocals', '人声')}
+            {stemBtn('drums', '鼓组')}
+            {stemBtn('bass', '贝斯')}
+            {stemBtn('other', '其他')}
+            {stemBtn('instrumental', '伴奏')}
+          </>
+        ) : (
+          <>
+            {stemBtn('vocals', '人声')}
+            {stemBtn('instrumental', '伴奏')}
+          </>
+        )}
       </div>
 
       {/* 分离状态区 */}
@@ -249,46 +316,65 @@ export function FxPanel({ onClose, anchorRef }: {
       )}
       {stemStatus && stemStatus.available && stemStatus.status === 'none' && (
         <div>
-          {/* 质量选择 */}
-          <div className="flex gap-2 mb-2">
-            {([['standard', '标准'], ['hq', '高质量']] as const).map(([q, label]) => (
-              <button key={q} onClick={() => chooseQuality(q)}
-                className={`flex-1 py-2 rounded-lg text-[13px] transition-colors ${
-                  quality === q ? 'bg-white/15 text-white font-medium' : 'text-white/45 hover:text-white hover:bg-white/10'}`}>
-                {label}
-              </button>
-            ))}
-          </div>
-          <p className="text-[11px] text-white/25 mb-2.5 leading-relaxed">
-            {quality === 'hq'
-              ? (stemStatus.gpu
-                  ? 'BS PolarFormer 最新模型 · GPU 约 30 秒'
-                  : 'BS PolarFormer 最新模型 · 无 GPU 时 CPU 约 20-40 分钟')
-              : 'MDX23C 模型，CPU 约 5-15 分钟，质量较旧版显著提升'}
-          </p>
-          {quality === 'hq' && !stemStatus.hq_ready ? (
+          {mode === '4' ? (
             <>
-              <button onClick={prepareHq} disabled={!!hqJob?.running}
-                className="w-full py-3 rounded-lg text-sm bg-[var(--accent)]/20 text-[var(--accent)] hover:bg-[var(--accent)]/30 transition-colors disabled:opacity-50">
-                {hqJob?.running ? '下载中…' : '下载高质量模型（102MB）'}
-              </button>
-              <p className="text-[11px] text-white/25 mt-2 leading-relaxed">
-                高质量模型不在 audio-separator 自带列表里，需要单独下（只下一次，之后一直可用）。
+              <p className="text-[11px] text-white/30 mb-2.5 leading-relaxed">
+                Demucs v4 ft · 鼓 / 贝斯 / 其他 / 人声。
+                {stemStatus.four_ready ? '模型已就绪。' : '首次需下载模型约 320MB。'}
+                {stemStatus.gpu ? 'GPU 约 1–2 分钟。' : 'CPU 约 10–20 分钟。'}
               </p>
-              {hqJob?.running && hqJob.log.length > 0 && (
-                <div className="mt-2 rounded-lg bg-black/30 p-2 max-h-20 overflow-y-auto font-mono text-[10px] text-white/35 space-y-0.5">
-                  {hqJob.log.slice(-4).map((l, i) => <p key={i} className="truncate">{l}</p>)}
-                </div>
-              )}
-              {hqJob?.done && !hqJob.ok && (
-                <p className="text-[11px] text-red-300/70 mt-2 break-all">下载失败：{hqJob.error || '见日志'}</p>
-              )}
+              <button onClick={() => startSeparation()} disabled={busy}
+                className="w-full py-3 rounded-lg text-sm bg-[var(--accent)]/20 text-[var(--accent)] hover:bg-[var(--accent)]/30 transition-colors disabled:opacity-50">
+                {busy ? '启动中…' : '分离四轨（可单独听鼓/贝斯）'}
+              </button>
+              <p className="text-[11px] text-white/20 mt-2 leading-relaxed">
+                四轨会替换现有缓存，避免两份同时占空间。
+              </p>
             </>
           ) : (
-            <button onClick={() => startSeparation()} disabled={busy}
-              className="w-full py-3 rounded-lg text-sm bg-[var(--accent)]/20 text-[var(--accent)] hover:bg-[var(--accent)]/30 transition-colors disabled:opacity-50">
-              {busy ? '启动中…' : '人声 / 伴奏分离'}
-            </button>
+            <>
+              {/* 质量选择 */}
+              <div className="flex gap-2 mb-2">
+                {([['standard', '标准'], ['hq', '高质量']] as const).map(([q, label]) => (
+                  <button key={q} onClick={() => chooseQuality(q)}
+                    className={`flex-1 py-2 rounded-lg text-[13px] transition-colors ${
+                      quality === q ? 'bg-white/15 text-white font-medium' : 'text-white/45 hover:text-white hover:bg-white/10'}`}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] text-white/25 mb-2.5 leading-relaxed">
+                {quality === 'hq'
+                  ? (stemStatus.gpu
+                      ? 'BS PolarFormer 最新模型 · GPU 约 30 秒'
+                      : 'BS PolarFormer 最新模型 · 无 GPU 时 CPU 约 20-40 分钟')
+                  : 'MDX23C 模型，CPU 约 5-15 分钟，质量较旧版显著提升'}
+              </p>
+              {quality === 'hq' && !stemStatus.hq_ready ? (
+                <>
+                  <button onClick={prepareHq} disabled={!!hqJob?.running}
+                    className="w-full py-3 rounded-lg text-sm bg-[var(--accent)]/20 text-[var(--accent)] hover:bg-[var(--accent)]/30 transition-colors disabled:opacity-50">
+                    {hqJob?.running ? '下载中…' : '下载高质量模型（102MB）'}
+                  </button>
+                  <p className="text-[11px] text-white/25 mt-2 leading-relaxed">
+                    高质量模型不在 audio-separator 自带列表里，需要单独下（只下一次，之后一直可用）。
+                  </p>
+                  {hqJob?.running && hqJob.log.length > 0 && (
+                    <div className="mt-2 rounded-lg bg-black/30 p-2 max-h-20 overflow-y-auto font-mono text-[10px] text-white/35 space-y-0.5">
+                      {hqJob.log.slice(-4).map((l, i) => <p key={i} className="truncate">{l}</p>)}
+                    </div>
+                  )}
+                  {hqJob?.done && !hqJob.ok && (
+                    <p className="text-[11px] text-red-300/70 mt-2 break-all">下载失败：{hqJob.error || '见日志'}</p>
+                  )}
+                </>
+              ) : (
+                <button onClick={() => startSeparation()} disabled={busy}
+                  className="w-full py-3 rounded-lg text-sm bg-[var(--accent)]/20 text-[var(--accent)] hover:bg-[var(--accent)]/30 transition-colors disabled:opacity-50">
+                  {busy ? '启动中…' : '人声 / 伴奏分离'}
+                </button>
+              )}
+            </>
           )}
           {!stemStatus.available && (
             <p className="text-[11px] text-white/25 mt-2 leading-relaxed">
@@ -304,9 +390,11 @@ export function FxPanel({ onClose, anchorRef }: {
               style={{ width: `${stemStatus.progress ?? 0}%` }} />
           </div>
           <p className="text-[11px] text-white/25 mt-2">
-            {(stemStatus.progress ?? 0) <= 12
-              ? '首次使用需要下载分离模型（约 66MB），进度会停在这一步一两分钟，属于正常现象'
-              : `正在分离${stemStatus.quality === 'hq' ? '（高质量模型，耗时较长）' : ''}，可在后台等待，完成后自动可切换音轨`}
+            {stemStatus.stage
+              ? `${stemStatus.stage}…`
+              : (stemStatus.progress ?? 0) <= 12
+                ? '首次使用需要下载分离模型（约 66MB），进度会停在这一步一两分钟，属于正常现象'
+                : `正在分离${stemStatus.quality === 'hq' ? '（高质量模型，耗时较长）' : ''}，可在后台等待，完成后自动可切换音轨`}
           </p>
         </div>
       )}
@@ -314,17 +402,57 @@ export function FxPanel({ onClose, anchorRef }: {
         <p className="text-xs text-red-300/70 break-all">分离失败：{stemStatus.error}</p>
       )}
       {stemStatus && stemStatus.status === 'ready' && (
-        <div className="flex items-center justify-between">
+        <>
+        <div className="flex items-center justify-between gap-2">
           <p className="text-xs text-white/25">
-            已缓存{stemStatus.quality === 'hq' ? '高质量' : '标准'}分离结果，切音轨保留进度
+            已缓存{stemStatus.mode === '4' ? '四轨' : stemStatus.quality === 'hq' ? '高质量' : '标准'}分离结果，切音轨保留进度
+            {stemStatus.mode === '2' && stemStatus.format === 'flac' && stemStatus.has_preview
+              && <span className="text-[var(--accent)]/60"> · FLAC + 320k 副本，默认播 FLAC</span>}
+            {stemStatus.mode === '2' && stemStatus.format === 'mp3'
+              && <span className="text-amber-300/60"> · 当前为 320k MP3</span>}
           </p>
-          {stemStatus.quality !== 'hq' && (
-            <button onClick={() => startSeparation('hq')} disabled={busy}
-              className="text-xs px-2.5 py-1.5 rounded-lg text-[var(--accent)]/70 hover:text-[var(--accent)] hover:bg-white/10 shrink-0 disabled:opacity-50 transition-colors">
-              升级高质量
-            </button>
-          )}
+          <div className="flex items-center gap-1 shrink-0">
+            {stemStatus.mode === '2' && stemStatus.format === 'mp3' && (
+              <button onClick={() => startSeparation(quality, true)} disabled={busy}
+                className="text-xs px-2.5 py-1.5 rounded-lg text-amber-200/70 hover:text-amber-200 hover:bg-white/10 disabled:opacity-50 transition-colors">
+                重分离 FLAC
+              </button>
+            )}
+            {stemStatus.mode !== mode && (
+              <button onClick={() => startSeparation()} disabled={busy}
+                className="text-xs px-2.5 py-1.5 rounded-lg text-[var(--accent)]/70 hover:text-[var(--accent)] hover:bg-white/10 disabled:opacity-50 transition-colors">
+                换成{mode === '4' ? '四轨' : '两轨'}
+              </button>
+            )}
+            {stemStatus.mode !== '4' && stemStatus.quality !== 'hq' && (
+              <button onClick={() => startSeparation('hq')} disabled={busy}
+                className="text-xs px-2.5 py-1.5 rounded-lg text-[var(--accent)]/70 hover:text-[var(--accent)] hover:bg-white/10 disabled:opacity-50 transition-colors">
+                升级高质量
+              </button>
+            )}
+          </div>
         </div>
+        {stemStatus.mode === '4' && (
+          <div className="flex items-center justify-between gap-2 mt-1.5 pt-1.5 border-t border-white/8">
+            <p className="text-[11px] text-white/25">
+              {stemStatus.size_mb ? `${stemStatus.size_mb}MB` : ''}
+              {stemStatus.format ? ` · ${stemStatus.format.toUpperCase()}` : ''}
+            </p>
+            <div className="flex items-center gap-1 shrink-0">
+              {stemStatus.format !== 'mp3' && (
+                <button onClick={compactStems} disabled={busy}
+                  className="text-[11px] px-2 py-1 rounded-md text-[var(--accent)]/70 hover:text-[var(--accent)] hover:bg-white/10 disabled:opacity-50 transition-colors">
+                  压缩到 MP3
+                </button>
+              )}
+              <button onClick={removeStems} disabled={busy}
+                className="text-[11px] px-2 py-1 rounded-md text-red-300/60 hover:text-red-300 hover:bg-white/10 disabled:opacity-50 transition-colors">
+                清除
+              </button>
+            </div>
+          </div>
+        )}
+        </>
       )}
     </div>
   );

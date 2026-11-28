@@ -138,12 +138,29 @@ export function PlayerBar() {
   const [linkOn, setLinkOn] = useState<'song' | 'artist' | null>(null);
   const [melodyOn, setMelodyOn] = useState(false);
   const [songMenuAt, setSongMenuAt] = useState<DOMRect | null>(null);
+  const smoothFillRef = useRef<HTMLDivElement | null>(null);
   const songMenuBtnRef = useRef<HTMLButtonElement>(null);
   const { favorites, toggleFav } = useLibrary();
   const melodyBtnRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
   const artistRef = useRef<HTMLParagraphElement>(null);
   const fxBtnRef = useRef<HTMLButtonElement>(null); // 音效面板锚点（面板中心对此按钮居中）
+
+  // 播放器进度条：store 的 currentTime 被节流到 500ms（2Hz），直接用会跳格。
+  // 这里用 RAF 读 audio.currentTime，只更新视觉填充，不触发 React 重渲染。
+  useEffect(() => {
+    let raf = 0;
+    const tick = () => {
+      const a = document.querySelector('audio');
+      const el = smoothFillRef.current;
+      if (a && el && a.duration > 0) {
+        el.style.width = `${Math.min(100, Math.max(0, (a.currentTime / a.duration) * 100))}%`;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, []);
 
   // 切歌重置
   useEffect(() => { setLyrics(null); setLinkOn(null); setMelodyOn(false); }, [currentSong?.id]);
@@ -299,8 +316,14 @@ export function PlayerBar() {
           />
         )}
         <div className="absolute top-0 left-0 right-0 -translate-y-1/2 px-0 z-10">
-          <input type="range" min={0} max={100} value={pct} onChange={onProgress} className="progress-bar w-full"
-            style={{ backgroundImage: `linear-gradient(to right, var(--accent) ${pct}%, rgba(255,255,255,0.06) ${pct}%)` }} />
+          <div className="relative">
+            <div className="absolute left-0 top-[9px] h-[4px] w-full rounded-full bg-white/8" />
+            <div ref={smoothFillRef} data-player-fill="1"
+              className="absolute left-0 top-[9px] h-[4px] w-0 rounded-full bg-[var(--accent)] pointer-events-none" />
+            <input type="range" min={0} max={100} value={pct} onChange={onProgress}
+              className="progress-bar relative w-full bg-transparent"
+              style={{ backgroundColor: 'transparent', backgroundImage: 'none' }} />
+          </div>
         </div>
 
         <div className="flex items-center gap-3 min-w-[180px] max-w-[260px] max-md:min-w-[100px] max-md:max-w-[140px]">

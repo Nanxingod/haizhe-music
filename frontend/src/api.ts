@@ -67,6 +67,25 @@ export const api = {
 
   getLyrics: (id: string) => fetchJSON<Lyrics>(`${BASE}/api/lyrics/${id}`),
 
+  getCacheOverview: () => fetchJSON<{
+    root: string; total_mb: number;
+    categories: { key: string; name: string; path: string; size_mb: number; count: number;
+      items: { id?: string; name: string; size_mb: number; meta?: string }[] }[];
+  }>(`${BASE}/api/cache/overview`),
+
+  clearCache: (kind: string) =>
+    fetch(`${BASE}/api/cache/clear?kind=${kind}`, { method: 'POST' }).then(r => r.json()),
+
+  getBandCache: (id: string, mode: 'basic' | 'advanced') =>
+    fetchJSON<Record<string, unknown>>(`${BASE}/api/band/cache/${id}?mode=${mode}`),
+
+  putBandCache: (id: string, mode: 'basic' | 'advanced', payload: Record<string, unknown>) =>
+    fetch(`${BASE}/api/band/cache/${id}?mode=${mode}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).then(r => r.json()),
+
   streamUrl: (id: string, stem = '') =>
     `${BASE}/api/stream/${id}${stem && stem !== 'original' ? `?stem=${stem}` : ''}`,
 
@@ -155,8 +174,11 @@ export const api = {
   listStems: () =>
     fetchJSON<{ available: boolean; gpu: boolean; items: StemItem[] }>(`${BASE}/api/stems`),
 
-  separateStems: async (id: string, quality: StemQuality = 'standard'): Promise<StemStatus> => {
-    const res = await fetch(`${BASE}/api/stems/${id}/separate?quality=${quality}`, { method: 'POST' });
+  separateStems: async (id: string, quality: StemQuality = 'standard',
+                        mode: '2' | '4' = '2', force = false): Promise<StemStatus> => {
+    const res = await fetch(
+      `${BASE}/api/stems/${id}/separate?quality=${quality}&mode=${mode}&force=${force ? 1 : 0}`,
+      { method: 'POST' });
     if (!res.ok) throw new Error((await res.text().catch(() => '')) || `Error ${res.status}`);
     return res.json();
   },
@@ -164,14 +186,35 @@ export const api = {
   deleteStems: (id: string) =>
     fetch(`${BASE}/api/stems/${id}`, { method: 'DELETE' }).then(r => r.json()),
 
+  deleteStemVariant: (id: string, kind: 'flac' | 'mp3') =>
+    fetch(`${BASE}/api/stems/${id}/variant?kind=${kind}`, { method: 'DELETE' })
+      .then(r => r.json()),
+
+  stemPreviewUrl: (id: string, stem = 'vocals') =>
+    `${BASE}/api/stems/${id}/preview?stem=${stem}`,
+
+  transcodeStems: (id: string, bitrate: '192k' | '256k' | '320k', mode: 'copy' | 'replace') =>
+    postJSON<{ ok: boolean; reason?: string; before_mb?: number; after_mb?: number }>(
+      `${BASE}/api/stems/${id}/transcode`, { bitrate, mode }),
+
+  compactStems: (id: string) =>
+    postJSON<{ ok: boolean; reason?: string; before_mb?: number; after_mb?: number; freed_mb?: number }>(
+      `${BASE}/api/stems/${id}/compact`, {}),
+
   // V13: 相关视频检索（现场版/翻唱）
   // signal 用于超时中断：后端补齐阶段可能被慢查询占住，不能无限等
   getRelinks: (id: string, refresh = false, signal?: AbortSignal) =>
     fetchJSON<RelinkResult>(`${BASE}/api/relinks/${id}${refresh ? '?refresh=1' : ''}`, signal),
 
   /** 旋律：人声轨音高提取（首次约 20 秒，之后走缓存） */
-  getMelody: (id: string, refresh = false) =>
-    fetchJSON<MelodyData>(`${BASE}/api/melody/${id}${refresh ? '?refresh=1' : ''}`),
+  getMelody: (id: string, refresh = false, mix = false) =>
+    fetchJSON<MelodyData>(
+      `${BASE}/api/melody/${id}?refresh=${refresh ? 1 : 0}&mix=${mix ? 1 : 0}`),
+
+  /** 单声部乐器音符（贝斯/其他），复用旋律的 f0→音符 */
+  getStemNotes: (id: string, stem: 'bass' | 'other' | 'vocals' = 'bass') =>
+    fetchJSON<{ status: string; notes: { t: number; d: number; midi: number }[] }>(
+      `${BASE}/api/notes/${id}?stem=${stem}`),
 
   /** 歌手维度的相关视频（现场/翻唱/MV） */
   getArtistRelinks: (name: string, refresh = false, signal?: AbortSignal) =>

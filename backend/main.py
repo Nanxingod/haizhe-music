@@ -1,6 +1,7 @@
 """音乐播放器后端 - FastAPI 服务（V10.1 稳定版）"""
 
 import os
+import shutil
 import re
 import gc
 import asyncio
@@ -16,10 +17,12 @@ import deps
 deps.ensure_path()          # 可选依赖目录（%LOCALAPPDATA%\Haizhe\deps / 兼容旧 vendor）
 
 import scanner
-from scanner import scan_all, search_songs, get_songs_by_artist, COVER_CACHE_DIR
+from scanner import scan_all, search_songs, get_songs_by_artist
 from lyrics import parse_lrc
 from models import Song, Artist
 import separator as stems_mod
+import band_cache as band_cache_mod
+import cache_paths
 import relinks as relink_mod
 import artist_info as artist_mod
 import melody as melody_mod
@@ -39,6 +42,7 @@ async def lifespan(app: FastAPI):
     """
     global ALL_SONGS, ARTISTS
     ALL_SONGS, ARTISTS = scan_all()
+    cache_paths.migrate_all()   # 旧顶层缓存 → 海蜇缓存/
     # 老式 song_id 命名的分离目录改为「原文件名_C/G」
     stems_mod.migrate_legacy({s.id: s.file_path for s in ALL_SONGS})
     print(f"[Server] 启动完成，{len(ALL_SONGS)} 首歌就绪")
@@ -298,17 +302,20 @@ STREAM_BUF = 128 * 1024
 
 
 @app.get("/api/stream/{song_id}")
-async def stream_audio(song_id: str, request: Request, stem: str = Query(default="")):
+async def stream_audio(song_id: str, request: Request, stem: str = Query(default=""),
+                       variant: str = Query(default="")):
     song = next((s for s in ALL_SONGS if s.id == song_id), None)
     if not song:
         raise HTTPException(404, "歌曲不存在")
 
     # V12: 支持播放分离出的人声/伴奏音轨（FLAC 缓存）
-    if stem in ("vocals", "instrumental"):
-        f = stems_mod.stems_path(song_id, stem)
-        if not f.exists():
-            raise HTTPException(404, f"该歌曲没有分离的{stem}音轨，请先执行分离")
-        filepath, mime = str(f), "audio/flac"
+    if stem in ("vocals", "instrumental", "drums", "bass", "other"):
+        f = (stems_mod.preview_path(song_id, stem, variant) if variant
+             else stems_mod.stems_path(song_id, stem))
+        if not f or not f.exists():
+            raise HTTPException(404, f"该歌曲没有可试听的{stem}音轨")
+        filepath = str(f)
+        mime = "audio/mpeg" if f.suffix.lower() == ".mp3" else "audio/flac"
     else:
         filepath, mime = song.file_path, "audio/mpeg"
 
@@ -387,7 +394,7 @@ async def get_cover(song_id: str, size: int = Query(default=150, ge=50, le=800))
 
     # 缩略图：从磁盘缓存直接返回（扫描时已预提取为 150px JPEG）
     if size < 800:
-        thumb = COVER_CACHE_DIR / f"{song_id}.jpg"
+        thumb = scanner.COVER_CACHE_DIR / f"{song_id}.jpg"
         if thumb.exists():
             return FileResponse(
                 thumb, media_type="image/jpeg",
@@ -405,6 +412,147 @@ async def get_cover(song_id: str, size: int = Query(default=150, ge=50, le=800))
         return Response(content=raw[0], media_type=raw[1],
                       headers={"Cache-Control": "public, max-age=3600"})
     raise HTTPException(404, "该歌曲没有封面")
+
+
+def _cache_dir_size(path) -> tuple[int, int]:
+    """(bytes, files)"""
+    total = 0
+    count = 0
+    if path and path.exists():
+        for f in path.rglob("*"):
+            if f.is_file():
+                try:
+                    total += f.stat().st_size
+                    count += 1
+                except OSError:
+                    pass
+    return total, count
+
+
+def _cache_items(path, limit: int = 60) -> list[dict]:
+    items = []
+    if not path or not path.exists():
+        return items
+    def _mtime(x):
+        try:
+            return x.stat().st_mtime if x.is_file() else 0
+        except OSError:
+            return 0
+    for f in sorted(path.rglob("*"), key=_mtime, reverse=True):
+        if not f.is_file():
+            continue
+        try:
+            items.append({"name": str(f.relative_to(path)), "size_mb": round(f.stat().st_size / 1048576, 2)})
+        except OSError:
+            pass
+        if len(items) >= limit:
+            break
+    return items
+
+
+@app.get("/api/cache/overview")
+def cache_overview():
+    """设置页缓存总览：每个子目录的体积/数量/最近文件。"""
+    cats = []
+
+    stems = stems_mod.list_ready()
+    titles = {s.id: s.title for s in ALL_SONGS}
+    stem_size = sum(int(x.get("size_mb", 0) * 1048576) for x in stems)
+    cats.append({
+        "key": "stems",
+        "name": "人声分离",
+        "path": str(stems_mod.stems_dir()),
+        "size_mb": round(stem_size / 1048576, 1),
+        "count": len(stems),
+        "items": [{
+            "id": x["song_id"],
+            "name": titles.get(x["song_id"], x["song_id"]),
+            "size_mb": x.get("size_mb", 0),
+            "meta": " · ".join(str(v) for v in (
+                {"flac": "FLAC", "mp3": "MP3"}.get(x.get("format") or "", ""),
+                (x.get("bitrate") or ""),
+                ("四轨" if x.get("mode") == "4" else "两轨"),
+                (x.get("quality") or ""),
+            ) if v),
+        } for x in stems][:60],
+    })
+
+    for key, name, sub in (
+        ("melody", "旋律", "旋律"),
+        ("band", "乐手团分析", "乐手团"),
+        ("insights", "曲库画像", "曲库分析"),
+        ("artist", "歌手简介", "歌手简介"),
+        ("relinks", "相关视频", "相关视频"),
+    ):
+        path = cache_paths.sub(sub)
+        size, count = _cache_dir_size(path)
+        items = _cache_items(path)
+        if key == "band":
+            for it in items:
+                base = it["name"].split("_")[0]
+                it["name"] = f"{titles.get(base, base)} · {it['name'].rsplit('_', 1)[-1].replace('.json','')}"
+        cats.append({
+            "key": key, "name": name, "path": str(path),
+            "size_mb": round(size / 1048576, 1), "count": count, "items": items,
+        })
+
+    covers = scanner.COVER_CACHE_DIR
+    csize, ccount = _cache_dir_size(covers)
+    cats.append({
+        "key": "covers", "name": "封面缩略图", "path": str(covers),
+        "size_mb": round(csize / 1048576, 1), "count": ccount,
+        "items": _cache_items(covers),
+    })
+
+    total = sum(c["size_mb"] for c in cats)
+    return {"root": str(cache_paths.root()), "total_mb": round(total, 1), "categories": cats}
+
+
+@app.post("/api/cache/clear")
+def cache_clear(kind: str = Query(default="")):
+    """只清可再生缓存；不动音乐文件。"""
+    if kind == "stems":
+        if stems_mod.is_busy():
+            raise HTTPException(409, "有分离任务正在进行，完成后再清理")
+        items = stems_mod.list_ready()
+        for x in items:
+            stems_mod.delete_stems(x["song_id"])
+        return {"ok": True, "removed": len(items)}
+    mapping = {
+        "melody": "旋律", "band": "乐手团", "insights": "曲库分析",
+        "artist": "歌手简介", "relinks": "相关视频",
+    }
+    if kind == "covers":
+        path = scanner.COVER_CACHE_DIR
+    elif kind in mapping:
+        path = cache_paths.sub(mapping[kind])
+    else:
+        raise HTTPException(400, "未知缓存类型")
+    before, count = _cache_dir_size(path)
+    if path and path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    return {"ok": True, "removed": count, "freed_mb": round(before / 1048576, 1)}
+
+
+@app.get("/api/band/cache/{song_id}")
+def band_cache_get(song_id: str, mode: str = Query(default="basic")):
+    """乐手团分析缓存（基础班/进阶班）"""
+    song = next((s for s in ALL_SONGS if s.id == song_id), None)
+    if not song:
+        raise HTTPException(404, "歌曲不存在")
+    data = band_cache_mod.get(song_id, mode)
+    if data is None:
+        raise HTTPException(404, "没有缓存")
+    return data
+
+
+@app.put("/api/band/cache/{song_id}")
+def band_cache_put(song_id: str, body: dict, mode: str = Query(default="basic")):
+    song = next((s for s in ALL_SONGS if s.id == song_id), None)
+    if not song:
+        raise HTTPException(404, "歌曲不存在")
+    size = band_cache_mod.put(song_id, mode, body)
+    return {"ok": True, "bytes": size}
 
 
 @app.get("/api/lyrics/{song_id}")
@@ -504,7 +652,7 @@ async def delete_bg_image(area: str, filename: str):
 
 @app.get("/api/status")
 async def get_status():
-    thumb_count = len(list(COVER_CACHE_DIR.glob("*.jpg"))) if COVER_CACHE_DIR.exists() else 0
+    thumb_count = len(list(scanner.COVER_CACHE_DIR.glob("*.jpg"))) if scanner.COVER_CACHE_DIR.exists() else 0
     return {"songs": len(ALL_SONGS), "artists": len(ARTISTS), "music_dir": str(scanner.MUSIC_DIR), "cached_covers": thumb_count}
 
 
@@ -538,13 +686,15 @@ def set_config(body: dict):
     if not ok:
         raise HTTPException(400, msg)
     ALL_SONGS, ARTISTS = scan_all()
-    # 切换目录后同样执行老目录命名迁移并重建 stems 索引
+    # 切换目录后必须重置索引（否则还指向旧曲库），再做老目录命名迁移
+    stems_mod.reset_index()
     stems_mod.migrate_legacy({s.id: s.file_path for s in ALL_SONGS})
     # 曲库变了 → 相关视频的磁盘索引/内存缓存全部作废（磁盘文件留在原曲库目录里）
     relink_mod.clear_cache()
     artist_mod.clear_cache()
     melody_mod.clear_cache()
     lib_mod.clear_cache()
+    band_cache_mod.clear_cache()
     print(f"[Config] 音乐目录已切换: {msg}，共 {len(ALL_SONGS)} 首")
     return {"music_dir": msg, "songs": len(ALL_SONGS), "artists": len(ARTISTS),
             "relink": relink_mod.status()}
@@ -565,14 +715,26 @@ def get_relinks(song_id: str, refresh: int = Query(default=0)):
 
 
 @app.get("/api/melody/{song_id}")
-def get_melody(song_id: str, refresh: int = Query(default=0)):
+def get_melody(song_id: str, refresh: int = Query(default=0),
+               mix: int = Query(default=0)):
     """旋律：人声轨 → CREPE/pyin → 音符 + 按歌词句分组。
     首次约 20 秒（GPU），结果落盘到 <音乐目录>/旋律/，之后秒开。"""
     song = next((s for s in ALL_SONGS if s.id == song_id), None)
     if not song:
         raise HTTPException(404, "歌曲不存在")
     return melody_mod.get(song_id, song.file_path, song.title,
-                          song.lrc_path, force=bool(refresh))
+                          song.lrc_path, force=bool(refresh), allow_mix=bool(mix))
+
+
+@app.get("/api/notes/{song_id}")
+def get_stem_notes(song_id: str, stem: str = Query(default="bass")):
+    """单声部乐器的音符（贝斯/其他）：复用旋律的 f0→音符，音域按乐器放宽。"""
+    song = next((s for s in ALL_SONGS if s.id == song_id), None)
+    if not song:
+        raise HTTPException(404, "歌曲不存在")
+    if stem not in ("bass", "other", "vocals"):
+        raise HTTPException(400, "只支持 bass / other / vocals")
+    return melody_mod.stem_notes(song_id, song.title, stem)
 
 
 @app.get("/api/artist-relinks")
@@ -601,6 +763,7 @@ async def stems_list():
         "gpu": stems_mod.has_gpu(),
         "missing": deps.missing("stems"),      # 空 = 环境齐了；非空可直接引导安装
         "hq_ready": stems_mod.hq_ready(),      # 高质量模型（102MB）是否已下载
+        "four_ready": stems_mod.four_stem_ready(),  # Demucs 四轨模型（约 320MB）是否已下载
         "items": stems_mod.list_ready(),
     }
 
@@ -627,15 +790,26 @@ async def stems_status(song_id: str):
         "gpu": stems_mod.has_gpu(),
         "missing": deps.missing("stems"),
         "hq_ready": stems_mod.hq_ready(),
+        "four_ready": stems_mod.four_stem_ready(),
         "status": "processing" if processing else ("ready" if ready else task.get("status", "none")),
         "progress": task.get("progress", 0) if processing else (100 if ready else task.get("progress", 0)),
+        "stage": task.get("stage", ""),
         "quality": task.get("quality") if processing else (stems_mod.cached_quality(song_id) if ready else None),
+        "mode": task.get("mode") if processing else (stems_mod.cached_mode(song_id) if ready else None),
+        "stems": ([k for k in stems_mod.FOUR_STEMS + ["instrumental"]
+                   if stems_mod.stems_path(song_id, k).exists()] if ready else []),
+        "size_mb": stems_mod.cache_info(song_id)["size_mb"],
+        "format": stems_mod.cache_info(song_id)["format"],
+        "has_preview": stems_mod.cache_info(song_id).get("has_preview", False),
+        "sig": stems_mod.stems_sig(song_id),
         "error": task.get("error"),
     }
 
 
 @app.post("/api/stems/{song_id}/separate")
-async def stems_start(song_id: str, quality: str = Query(default="standard")):
+async def stems_start(song_id: str, quality: str = Query(default="standard"),
+                      mode: str = Query(default="2"),
+                      force: int = Query(default=0)):
     song = next((s for s in ALL_SONGS if s.id == song_id), None)
     if not song:
         raise HTTPException(404, "歌曲不存在")
@@ -643,12 +817,43 @@ async def stems_start(song_id: str, quality: str = Query(default="standard")):
         raise HTTPException(503, "后端未安装 audio-separator（pip install audio-separator）")
     if quality not in stems_mod.MODELS:
         quality = "standard"
-    if stems_mod.stems_path(song_id, "vocals").exists() and stems_mod.cached_quality(song_id) == quality:
-        return {"status": "ready"}
-    err = stems_mod.start_separation(song_id, song.file_path, quality)
+    if mode not in ("2", "4"):
+        mode = "2"
+    if (not force
+            and stems_mod.stems_path(song_id, "vocals").exists()
+            and stems_mod.cached_mode(song_id) == mode
+            and (mode == "4" or stems_mod.cached_quality(song_id) == quality)):
+        return {"status": "ready", "mode": mode}
+    err = stems_mod.start_separation(song_id, song.file_path, quality, mode, bool(force))
     if err:
         raise HTTPException(409, err)
-    return {"status": "processing", "quality": quality}
+    return {"status": "processing", "quality": quality, "mode": mode}
+
+
+@app.delete("/api/stems/{song_id}/variant")
+def stems_delete_variant(song_id: str, kind: str = Query(default="flac")):
+    """只删除一个版本（flac 母带 / mp3 副本），让两个版本可独立回退"""
+    return stems_mod.delete_variant(song_id, kind)
+
+
+@app.post("/api/stems/{song_id}/transcode")
+def stems_transcode(song_id: str, body: dict):
+    """FLAC 母带 → MP3：copy=另存 320k 供 A/B，replace=覆盖省空间"""
+    return stems_mod.transcode_stems(
+        song_id, str(body.get("bitrate", "320k")), str(body.get("mode", "copy")))
+
+
+@app.get("/api/stems/{song_id}/preview")
+async def stems_preview(song_id: str, request: Request,
+                        stem: str = Query(default="vocals")):
+    """试听 320k 副本（支持 Range，可在播放器里拖动进度）"""
+    return await stream_audio(song_id, request, stem=stem, variant="320")
+
+
+@app.post("/api/stems/{song_id}/compact")
+def stems_compact(song_id: str):
+    """把已有的四轨 FLAC 缓存压成 MP3 192k（老缓存一键瘦身，幂等）"""
+    return stems_mod.compact_four(song_id)
 
 
 @app.delete("/api/stems/{song_id}")

@@ -42,7 +42,8 @@ if "torchaudio" not in sys.modules:
         _stub.load = _no_load
         sys.modules["torchaudio"] = _stub
 
-import scanner  # noqa: E402
+import scanner
+import cache_paths  # noqa: E402
 import deps as deps_mod  # noqa: E402
 import separator as stems_mod  # noqa: E402
 
@@ -99,9 +100,9 @@ def _f0_crepe(y: np.ndarray) -> tuple[np.ndarray, str]:
     return f0, f"crepe/{device}"
 
 
-def _f0_pyin(y: np.ndarray) -> tuple[np.ndarray, str]:
+def _f0_pyin(y: np.ndarray, fmin: float = FMIN, fmax: float = FMAX) -> tuple[np.ndarray, str]:
     f0, _, _ = _lb().pyin(
-        y, fmin=FMIN, fmax=FMAX, sr=SR,
+        y, fmin=fmin, fmax=fmax, sr=SR,
         frame_length=2048, hop_length=HOP, fill_na=np.nan,
     )
     return f0.astype(np.float64), "pyin"
@@ -134,24 +135,25 @@ def _gate_silence(f0: np.ndarray, y: np.ndarray) -> np.ndarray:
     return out
 
 
-def _detect_f0(y: np.ndarray) -> tuple[np.ndarray, str]:
+def _detect_f0(y: np.ndarray, fmin: float = FMIN,
+               fmax: float = FMAX) -> tuple[np.ndarray, str]:
     try:
         f0, method = _f0_crepe(y)
     except Exception as e:
         print(f"[Melody] CREPE 不可用，退 pyin: {e}")
-        f0, method = _f0_pyin(y)
+        f0, method = _f0_pyin(y, fmin, fmax)
     return _gate_silence(f0, y), method
 
 
 # ── 曲线 → 音符 ───────────────────────────────────────────────────
 
-def _segment(f0: np.ndarray) -> list[dict]:
+def _segment(f0: np.ndarray, fmin: float = FMIN, fmax: float = FMAX) -> list[dict]:
     """把逐帧 f0 合并成音符。半音量化 + 同音粘连 + 短线过滤。"""
     n = len(f0)
     if n == 0:
         return []
     midi = np.full(n, np.nan)
-    v = np.isfinite(f0) & (f0 > FMIN) & (f0 < FMAX)
+    v = np.isfinite(f0) & (f0 > fmin) & (f0 < fmax)
     midi[v] = 69.0 + 12.0 * np.log2(f0[v] / 440.0)
 
     # 量化到最近半音；NaN 保持
@@ -228,7 +230,7 @@ def _by_lines(notes: list[dict], lines: list[dict], duration: float) -> list[dic
 # ── 缓存 / 路径 ───────────────────────────────────────────────────
 
 def cache_dir() -> Path:
-    return scanner.MUSIC_DIR / DIR_NAME
+    return cache_paths.sub(DIR_NAME)
 
 
 def _safe_stem(name: str) -> str:
@@ -242,10 +244,75 @@ def _cache_path(filepath: str, title: str) -> Path:
     return cache_dir() / f"{base}.json"
 
 
+def _mix_cache_path(filepath: str, title: str) -> Path:
+    base = _safe_stem(Path(filepath).stem if filepath else title)
+    return cache_dir() / f"{base}_mix.json"
+
+
+def stem_notes(song_id: str, title: str, stem: str = "bass") -> dict:
+    """对任意 stem 跑同一套 f0→音符（贝斯等单声部乐器）。
+
+    与 get() 的区别：不依赖 LRC、不做按行分组；音域按乐器放宽（贝斯可到 30Hz）。
+    缓存单独一份，避免覆盖人声旋律。
+    """
+    miss = deps_mod.missing("melody")
+    if miss:
+        return {"status": "missing_deps", "feature": "melody", "missing": miss, "notes": []}
+
+    path = stems_mod.stems_path(song_id, stem)
+    if not path.exists():
+        return {"status": "no_stem", "stem": stem, "notes": []}
+
+    base = _safe_stem(title)
+    cache = cache_dir() / f"{base}_{stem}.json"
+    if cache.exists():
+        try:
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if data.get("engine") == ENGINE:
+                data["cached"] = True
+                return data
+        except Exception:
+            pass
+
+    try:
+        y, _ = _lb().load(str(path), sr=SR, mono=True)
+        t0 = time.time()
+        if stem == "bass":
+            # 贝斯用 YIN：CREPE 是为人声训练的，在贝斯上只有 19% 有效帧；
+            # pyin 准但一首歌要 60 秒；YIN + 能量门限 2 秒、音域也落在 C1–D#3。
+            fmin, fmax = 32.0, 400.0
+            f0 = _lb().yin(y, fmin=fmin, fmax=fmax, sr=SR,
+                           frame_length=2048, hop_length=HOP)
+            f0 = np.where(f0 <= 0, np.nan, f0).astype(np.float64)
+            f0 = _gate_silence(f0, y)
+            method = "yin"
+            notes = _segment(f0, fmin, fmax)
+        else:
+            fmin, fmax = FMIN, FMAX
+            f0, method = _detect_f0(y, fmin, fmax)
+            notes = _segment(f0, fmin, fmax)
+        data = {
+            "status": "ok", "stem": stem, "engine": ENGINE, "method": method,
+            "duration": round(len(y) / SR, 2), "notes": notes,
+            "took_ms": int((time.time() - t0) * 1000), "cached": False,
+        }
+        try:
+            cache_dir().mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+                             encoding="utf-8")
+        except Exception as e:
+            print(f"[Melody] stem 缓存写盘失败: {e}")
+        print(f"[Melody] {title} / {stem}: {len(notes)} 个音符, {method}")
+        return data
+    except Exception as e:
+        print(f"[Melody] stem 分析失败 {title}/{stem}: {e}")
+        return {"status": "error", "stem": stem, "message": str(e), "notes": []}
+
+
 # ── 对外 ─────────────────────────────────────────────────────────
 
 def get(song_id: str, filepath: str, title: str,
-        lrc_path: str | None, force: bool = False) -> dict:
+        lrc_path: str | None, force: bool = False, allow_mix: bool = False) -> dict:
     """返回旋律数据。status: ok / no_vocals / separator_unavailable / error"""
     # 缺 librosa 时直接告诉前端"去装组件"，别让用户看到 500
     miss = deps_mod.missing("melody")
@@ -273,10 +340,33 @@ def get(song_id: str, filepath: str, title: str,
                 pass
 
     if not has_vocals:
-        return {
-            "status": "no_vocals", "cached": False, "has_vocals": False,
-            "message": "这首歌还没有分离过人声，旋律需要人声轨才能算准",
-        }
+        if not allow_mix:
+            return {
+                "status": "no_vocals", "cached": False, "has_vocals": False,
+                "message": "这首歌还没有分离过人声，旋律需要人声轨才能算准",
+            }
+        # 基础班：直接在原曲上跑 f0，能给一条「人声（混音估计）」，但会被乐器干扰
+        mix_cache = _mix_cache_path(filepath, title)
+        if not force and mix_cache.exists():
+            try:
+                data = json.loads(mix_cache.read_text(encoding="utf-8"))
+                if data.get("engine") == ENGINE:
+                    data["cached"] = True
+                    data["source"] = "mix"
+                    return data
+            except Exception:
+                pass
+        with _analyze_sem:
+            if not force and mix_cache.exists():
+                try:
+                    data = json.loads(mix_cache.read_text(encoding="utf-8"))
+                    data["cached"] = True
+                    data["source"] = "mix"
+                    return data
+                except Exception:
+                    pass
+            return _analyze(song_id, filepath, title, lrc_path, False,
+                            audio_path=filepath, cache_path=mix_cache, source="mix")
 
     with _analyze_sem:
         # 排队期间别人可能已经算完落盘了，再查一次，避免重复分析
@@ -295,7 +385,9 @@ def get(song_id: str, filepath: str, title: str,
 
 
 def _analyze(song_id: str, filepath: str, title: str,
-             lrc_path: str | None, has_vocals: bool) -> dict:
+             lrc_path: str | None, has_vocals: bool,
+             audio_path: str | None = None, cache_path: Path | None = None,
+             source: str = "vocals") -> dict:
     # 缺 librosa 时直接告诉前端"去装组件"，别让用户看到 500
     miss = deps_mod.missing("melody")
     if miss:
@@ -305,7 +397,8 @@ def _analyze(song_id: str, filepath: str, title: str,
             "message": "缺少旋律分析所需的组件：" + "、".join(miss),
         }
 
-    vocals = stems_mod.stems_path(song_id, "vocals")
+    vocals = Path(audio_path) if audio_path else stems_mod.stems_path(song_id, "vocals")
+    out_cache = cache_path or _cache_path(filepath, title)
     t0 = time.time()
     try:
         y, _ = _lb().load(str(vocals), sr=SR, mono=True)
@@ -332,11 +425,12 @@ def _analyze(song_id: str, filepath: str, title: str,
             "lines": _by_lines(notes, lines, duration),
             "took_ms": int((time.time() - t0) * 1000),
             "cached": False,
-            "has_vocals": True,
+            "has_vocals": has_vocals,
+            "source": source,
         }
         try:
             cache_dir().mkdir(parents=True, exist_ok=True)
-            _cache_path(filepath, title).write_text(
+            out_cache.write_text(
                 json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         except Exception as e:
             print(f"[Melody] 写盘失败: {e}")
@@ -346,7 +440,7 @@ def _analyze(song_id: str, filepath: str, title: str,
     except Exception as e:
         print(f"[Melody] 分析失败 {title}: {e}")
         return {"status": "error", "message": str(e), "cached": False,
-                "has_vocals": True, "notes": [], "lines": []}
+                "has_vocals": has_vocals, "notes": [], "lines": []}
 
 
 def clear_cache() -> None:

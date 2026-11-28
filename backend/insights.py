@@ -21,6 +21,7 @@ from collections import Counter
 from pathlib import Path
 
 import scanner
+import cache_paths
 import relinks
 import artist_info
 
@@ -48,7 +49,7 @@ THEMES = [
 # ══════════════════════════════════════════════════════════════════
 
 def _dir() -> Path:
-    return scanner.MUSIC_DIR / "曲库分析"
+    return cache_paths.sub("曲库分析")
 
 
 def _labels_path() -> Path:

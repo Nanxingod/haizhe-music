@@ -10,6 +10,10 @@ import { isPipLocked, setPipLocked } from '../pipLock';
 
 type BgArea = 'main' | 'sidebar' | 'player';
 
+interface CacheItem { id?: string; name: string; size_mb: number; meta?: string }
+interface CacheCategory { key: string; name: string; path: string; size_mb: number; count: number; items: CacheItem[] }
+interface CacheOverview { root: string; total_mb: number; categories: CacheCategory[] }
+
 interface BgItem { name: string; file?: string; path: string; custom?: boolean; }
 interface BgConfig { main: string; sidebar: string; player: string; }
 /** V12.5: 每区域三参调节（遮罩浓度/对比度/模糊），兼容旧纯数字格式 */
@@ -90,7 +94,11 @@ export const SettingsPage = memo(function SettingsPage() {
   // 人声分离缓存
   const [stemsAvail, setStemsAvail] = useState(true);
   const [stemsItems, setStemsItems] = useState<StemItem[]>([]);
+  const [auditionFor, setAuditionFor] = useState<string | null>(null);
+  const [transBusy, setTransBusy] = useState<string | null>(null);
   const [songNames, setSongNames] = useState<Record<string, { title: string; artist: string }>>({});
+  const [cacheOv, setCacheOv] = useState<CacheOverview | null>(null);
+  const [cacheOpen, setCacheOpen] = useState<string | null>(null);
   // 音乐目录
   const [musicDir, setMusicDir] = useState('');
   const [dirInput, setDirInput] = useState('');
@@ -194,7 +202,54 @@ export const SettingsPage = memo(function SettingsPage() {
 
   const loadStems = useCallback(() => {
     api.listStems().then(d => { setStemsAvail(d.available); setStemsItems(d.items); }).catch(() => {});
+    // 分离/删除后总览也要跟着变
+    api.getCacheOverview().then(setCacheOv).catch(() => {});
   }, []);
+
+  const loadCache = useCallback(() => {
+    api.getCacheOverview().then(setCacheOv).catch(() => {});
+  }, []);
+
+  useEffect(() => { loadCache(); }, [loadCache]);
+
+  const clearCache = async (key: string, name: string) => {
+    if (!window.confirm(`清理「${name}」缓存？只删除可再生数据，不会动音乐文件。`)) return;
+    try {
+      await api.clearCache(key);
+      setCacheOpen(null);
+      loadCache();
+      loadStems();
+    } catch (e) {
+      window.alert(String((e as Error).message || e));
+    }
+  };
+
+  const deleteStemVariant = async (id: string, kind: 'flac' | 'mp3') => {
+    const label = kind === 'flac' ? 'FLAC 母带' : 'MP3 副本';
+    if (!window.confirm(`删除这首歌的${label}？另一种版本会保留。`)) return;
+    try {
+      await api.deleteStemVariant(id, kind);
+      loadStems();
+    } catch (e) {
+      window.alert(String((e as Error).message || e));
+    }
+  };
+
+  const transcodeStem = async (id: string, mode: 'copy' | 'replace') => {
+    if (mode === 'replace' && !window.confirm(
+      '用 320k MP3 覆盖 FLAC 母带并删除原文件？覆盖后无法无损还原（只能重新分离）。')) return;
+    setTransBusy(id);
+    try {
+      const r = await api.transcodeStems(id, '320k', mode);
+      if (!r.ok) throw new Error(r.reason || '转码失败');
+      setAuditionFor(id);
+      loadStems();
+    } catch (e) {
+      window.alert(String((e as Error).message || e));
+    } finally {
+      setTransBusy(null);
+    }
+  };
 
   useEffect(() => {
     loadStems();
@@ -402,8 +457,8 @@ export const SettingsPage = memo(function SettingsPage() {
           </div>
           {rescanMsg && <p className={`text-xs ${rescanMsg.startsWith('失败') ? 'text-red-300/70' : 'text-[var(--accent)]/80'}`}>{rescanMsg}</p>}
           <p className="text-xs text-white/25 leading-relaxed">
-            切换后立即重新扫描。人声分离结果保存在音乐目录下的「人声分离」文件夹，
-            相关视频搜索结果保存在「相关视频」文件夹，歌手简介缓存在「歌手简介」文件夹，
+            切换后立即重新扫描。人声分离结果保存在音乐目录下的「海蜇缓存 / 人声分离」文件夹，
+            相关视频搜索结果保存在「海蜇缓存 / 相关视频」文件夹，歌手简介缓存在「海蜇缓存 / 歌手简介」文件夹，
             都会随曲库一起备份/迁移。
           </p>
         </section>
@@ -891,6 +946,59 @@ export const SettingsPage = memo(function SettingsPage() {
           <p className="text-xs text-white/20">修改后需重新开启悬浮窗生效。歌词字体跟随上方「歌词字体」设置。</p>
         </section>
 
+        {/* ═══ 缓存总览 ═══ */}
+        <section className="glass-light rounded-2xl p-5 space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <h2 className="text-lg font-semibold">🗂 缓存总览</h2>
+            <div className="flex items-center gap-2">
+              <button onClick={() => { loadStems(); loadCache(); }}
+                className="text-[11px] px-2 py-1 rounded-md text-white/40 hover:bg-white/10 transition-colors">
+                刷新
+              </button>
+              <span className="text-xs text-white/40 tabular-nums">
+                {cacheOv ? `${cacheOv.total_mb} MB` : '统计中…'}
+              </span>
+            </div>
+          </div>
+          {cacheOv && <p className="text-[10px] text-white/20 truncate">{cacheOv.root}</p>}
+          <div className="grid grid-cols-2 gap-2 max-md:grid-cols-1">
+            {(cacheOv?.categories || []).map(c => (
+              <div key={c.key} title={c.path} className="rounded-lg bg-white/5 px-3 py-2.5">
+                <div className="flex items-center gap-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm truncate">{c.name}</p>
+                    <p className="text-[10px] text-white/25 tabular-nums">{c.count} 个 · {c.size_mb} MB</p>
+                  </div>
+                  <button onClick={() => setCacheOpen(cacheOpen === c.key ? null : c.key)}
+                    className="text-[11px] px-2 py-1 rounded-md text-white/45 hover:bg-white/10 transition-colors">
+                    {cacheOpen === c.key ? '收起' : '查看'}
+                  </button>
+                  <button onClick={() => clearCache(c.key, c.name)}
+                    className="text-[11px] px-2 py-1 rounded-md text-white/25 hover:text-red-300 transition-colors">
+                    清理
+                  </button>
+                </div>
+                {cacheOpen === c.key && (
+                  <div className="mt-2 max-h-40 overflow-y-auto space-y-0.5 border-t border-white/8 pt-2">
+                    {c.items.length === 0 ? (
+                      <p className="text-[10px] text-white/20">暂无文件</p>
+                    ) : c.items.map((it, i) => (
+                      <div key={`${it.id || it.name}-${i}`} className="flex items-center gap-2 text-[10px]">
+                        <span className="flex-1 truncate text-white/40">{it.name}</span>
+                        {it.meta && <span className="text-white/20 shrink-0">{it.meta}</span>}
+                        <span className="text-white/25 tabular-nums shrink-0">{it.size_mb} MB</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          <p className="text-[10px] text-white/20">
+            只列可再生缓存；清理不会删除音乐文件。分离结果/分析结果下次使用会自动重建。
+          </p>
+        </section>
+
         {/* ═══ 人声分离缓存 ═══ */}
         <section className="glass-light rounded-2xl p-5 space-y-4">
           <h2 className="text-lg font-semibold">🎤 人声分离缓存</h2>
@@ -903,19 +1011,83 @@ export const SettingsPage = memo(function SettingsPage() {
             <p className="text-xs text-white/30">暂无分离缓存。在播放栏"效果"面板中可以对当前歌曲做人声/伴奏分离。</p>
           ) : (
             <div className="space-y-1.5">
-              {stemsItems.map(it => (
-                <div key={it.song_id} className="flex items-center gap-3 py-1.5 px-3 rounded-lg bg-white/5">
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm truncate">{songNames[it.song_id]?.title || it.song_id}</p>
-                    <p className="text-[11px] text-white/25 truncate">
-                      {songNames[it.song_id]?.artist || '未知歌手'} · {it.size_mb} MB
-                      {it.quality === 'hq' && <span className="text-[var(--accent)]/70"> · 高质量</span>}
-                    </p>
+              {stemsItems.map(it => {
+                const hasMaster = it.format === 'flac';
+                const auditioning = auditionFor === it.song_id;
+                return (
+                  <div key={it.song_id} className="rounded-lg bg-white/5 px-3 py-2">
+                    <div className="flex items-center gap-3">
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm truncate">{songNames[it.song_id]?.title || it.song_id}</p>
+                        <p className="text-[11px] text-white/25 truncate">
+                          {songNames[it.song_id]?.artist || '未知歌手'} · {it.size_mb} MB
+                          {it.mode === '4' && ' · 四轨'}
+                          {it.format && ` · ${it.format.toUpperCase()}`}
+                          {it.bitrate && ` ${it.bitrate}`}
+                          {it.quality === 'hq' && <span className="text-[var(--accent)]/70"> · 高质量</span>}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {hasMaster && (
+                          <>
+                            <button onClick={() => transcodeStem(it.song_id, 'copy')}
+                              disabled={transBusy === it.song_id}
+                              className="text-[11px] px-2 py-1 rounded-md text-[var(--accent)]/70 hover:bg-white/10 disabled:opacity-40 transition-colors">
+                              320k 另存
+                            </button>
+                            <button onClick={() => transcodeStem(it.song_id, 'replace')}
+                              disabled={transBusy === it.song_id}
+                              className="text-[11px] px-2 py-1 rounded-md text-white/45 hover:bg-white/10 disabled:opacity-40 transition-colors">
+                              320k 覆盖
+                            </button>
+                            <button onClick={() => setAuditionFor(auditioning ? null : it.song_id)}
+                              className="text-[11px] px-2 py-1 rounded-md text-white/45 hover:bg-white/10 transition-colors">
+                              试听
+                            </button>
+                          </>
+                        )}
+                        {!hasMaster && it.mode === '4' && (
+                          <span className="text-[10px] text-white/20">192k MP3 · 320k 需重分离</span>
+                        )}
+                        {hasMaster && it.has_preview && (
+                          <>
+                            <button onClick={() => deleteStemVariant(it.song_id, 'flac')}
+                              className="text-[11px] px-2 py-1 rounded-md text-white/30 hover:text-red-300 transition-colors">删 FLAC</button>
+                            <button onClick={() => deleteStemVariant(it.song_id, 'mp3')}
+                              className="text-[11px] px-2 py-1 rounded-md text-white/30 hover:text-red-300 transition-colors">删 320k</button>
+                          </>
+                        )}
+                        <button onClick={() => deleteStem(it.song_id)}
+                          className="text-[11px] px-2 py-1 rounded-md text-white/30 hover:text-red-300 transition-colors">
+                          {hasMaster && it.has_preview ? '全删' : '删除'}
+                        </button>
+                      </div>
+                    </div>
+                    {auditioning && hasMaster && (
+                      <div className="mt-2 pt-2 border-t border-white/8 space-y-1.5">
+                        <p className="text-[10px] text-white/25">
+                          {it.has_preview
+                            ? `左：FLAC 母带 · 右：${it.bitrate || '320k'} 副本（同位置对齐，点开对比）`
+                            : '当前只有母带；先点「320k 另存」再点「试听」即可 A/B 对比'}
+                        </p>
+                        {(['vocals', 'instrumental'] as const).map(stem => (
+                          <div key={stem} className="flex items-center gap-2">
+                            <span className="w-8 shrink-0 text-[11px] text-white/40">
+                              {stem === 'vocals' ? '人声' : '伴奏'}
+                            </span>
+                            <audio controls preload="none" className="flex-1 h-8 min-w-0"
+                              src={api.streamUrl(it.song_id, stem)} />
+                            {it.has_preview && (
+                              <audio controls preload="none" className="flex-1 h-8 min-w-0"
+                                src={api.stemPreviewUrl(it.song_id, stem)} />
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <button onClick={() => deleteStem(it.song_id)}
-                    className="text-xs text-white/30 hover:text-red-300 transition-colors shrink-0">删除</button>
-                </div>
-              ))}
+                );
+              })}
               <p className="text-xs text-white/20 pt-1">
                 共 {stemsItems.length} 首 · {stemsItems.reduce((a, b) => a + b.size_mb, 0).toFixed(1)} MB
               </p>

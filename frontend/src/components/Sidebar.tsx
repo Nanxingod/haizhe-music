@@ -103,6 +103,21 @@ export const Sidebar = memo(function Sidebar() {
           <span className="ml-auto text-[9px] px-1.5 py-0.5 rounded bg-[var(--accent)]/15 text-[var(--accent)]/70 max-lg:hidden">新</span>
         </NavLink>
 
+        <NavLink
+          to="/band"
+          className={({ isActive }: { isActive: boolean }) =>
+            `flex items-center gap-3 px-4 py-3 rounded-xl text-[16px] font-medium transition-all duration-200 max-lg:justify-center max-lg:px-2 ${
+              isActive ? 'bg-white/12 text-white shadow-sm' : 'text-white/50 hover:text-white hover:bg-white/6'
+            }`
+          }
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>
+          </svg>
+          <span className="max-lg:hidden">乐手团</span>
+          <span className="ml-auto text-[9px] px-1.5 py-0.5 rounded bg-[var(--accent)]/15 text-[var(--accent)]/70 max-lg:hidden">新</span>
+        </NavLink>
+
         {/* 歌单列表 */}
         <div className="max-lg:hidden">
           <div className="flex items-center justify-between px-4 pt-3 pb-1">
