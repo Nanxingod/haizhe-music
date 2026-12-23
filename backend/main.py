@@ -28,6 +28,7 @@ import artist_info as artist_mod
 import melody as melody_mod
 import library as lib_mod
 import lyric_fetch as lyric_mod
+import word_lyrics as word_mod
 import insights as insights_mod
 
 ALL_SONGS: list[Song] = []
@@ -504,6 +505,14 @@ def cache_overview():
         "items": _cache_items(covers),
     })
 
+    wl_path = word_mod.cache_dir()
+    wsize, wcount = _cache_dir_size(wl_path)
+    cats.append({
+        "key": "wordlyrics", "name": "逐字歌词", "path": str(wl_path),
+        "size_mb": round(wsize / 1048576, 1), "count": wcount,
+        "items": _cache_items(wl_path),
+    })
+
     total = sum(c["size_mb"] for c in cats)
     return {"root": str(cache_paths.root()), "total_mb": round(total, 1), "categories": cats}
 
@@ -520,7 +529,7 @@ def cache_clear(kind: str = Query(default="")):
         return {"ok": True, "removed": len(items)}
     mapping = {
         "melody": "旋律", "band": "乐手团", "insights": "曲库分析",
-        "artist": "歌手简介", "relinks": "相关视频",
+        "artist": "歌手简介", "relinks": "相关视频", "wordlyrics": "逐字歌词",
     }
     if kind == "covers":
         path = scanner.COVER_CACHE_DIR
@@ -560,12 +569,43 @@ async def get_lyrics(song_id: str):
     song = next((s for s in ALL_SONGS if s.id == song_id), None)
     if not song:
         raise HTTPException(404, "歌曲不存在")
+    # 逐字歌词缓存优先（只读缓存；没有就用本地 .lrc）
+    word = word_mod.get_cached(song.id)
+    if word:
+        try:
+            return word_mod.to_lyrics(word)
+        except Exception:
+            pass
     if not song.lrc_path:
         raise HTTPException(404, "该歌曲没有歌词文件")
     try:
         return parse_lrc(song.lrc_path)
     except Exception as e:
         raise HTTPException(500, f"歌词解析失败: {e}")
+
+
+# ═══ 逐字歌词（V15.39）：LX 本地缓存 → QQ QRC → 酷狗 KRC → 网易云 YRC ═══
+# 只写 海蜇缓存/逐字歌词/*.json；不改音频、不改 .lrc。
+@app.get("/api/word-lyrics/stats")
+def word_lyrics_stats():
+    return word_mod.stats(ALL_SONGS)
+
+
+@app.post("/api/word-lyrics/fetch/{song_id}")
+def word_lyrics_fetch(song_id: str, force: bool = Query(default=False)):
+    song = next((s for s in ALL_SONGS if s.id == song_id), None)
+    if not song:
+        raise HTTPException(404, "歌曲不存在")
+    return word_mod.fetch_one(song, force=force)
+
+
+@app.post("/api/word-lyrics/fill")
+def word_lyrics_fill(body: dict):
+    limit = int((body or {}).get("limit") or 20)
+    force = bool((body or {}).get("force"))
+    r = word_mod.fill_batch(ALL_SONGS, limit=limit, force=force)
+    r["stats"] = word_mod.stats(ALL_SONGS)
+    return r
 
 
 # --- 背景图：默认图（frontend/public）+ 自定义上传（backend/cache/bg）---
@@ -881,6 +921,6 @@ if __name__ == "__main__":
     # 引发前端 MEDIA_ERR_NETWORK → 错误处理器无限切歌的死亡螺旋
     # 个人音乐播放器无需 worker 回收；Python GC 每 5 分钟运行足够
     uvicorn.run(
-        app, host="0.0.0.0", port=8765, log_level="warning",
+        app, host="0.0.0.0", port=18765, log_level="warning",
         timeout_keep_alive=30, limit_concurrency=50,
     )

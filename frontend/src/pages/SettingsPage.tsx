@@ -1,10 +1,12 @@
 // 设置页 - 背景DIY + 字体DIY + 人声分离缓存管理
 
-import { useState, useEffect, useCallback, memo } from 'react';
+import { useState, useEffect, useCallback, useRef, memo } from 'react';
 import { api, API_BASE } from '../api';
 import { usePlayer } from '../store';
 import type { StemItem, RelinkConfig, DepsInfo } from '../types';
-import { applyBgStyle, type BgAdjust } from '../App';
+import { applyBgStyle, isBgColor, bgColorValue, makeBgColor, type BgAdjust } from '../App';
+import { BgCropModal } from '../components/BgCropModal';
+import { isPowerSaveEnabled, setPowerSaveEnabled, useIdle } from '../power';
 import { SKINS, applySkin, currentSkin, type SkinId } from '../skin';
 import { isPipLocked, setPipLocked } from '../pipLock';
 
@@ -83,6 +85,11 @@ export const SettingsPage = memo(function SettingsPage() {
   }, []);
   const [imageLists, setImageLists] = useState<Record<BgArea, BgItem[]>>({ main: [], sidebar: [], player: [] });
   const [uploading, setUploading] = useState<Record<BgArea, boolean>>({ main: false, sidebar: false, player: false });
+  // 背景裁剪任务（上传新图 / 重新裁剪已有自定义图）
+  const [cropTask, setCropTask] = useState<{ area: BgArea; src: string; name: string; aspect: number; replace?: BgItem } | null>(null);
+  // 性能与省电（V15.40）
+  const [powerSave, setPowerSaveState] = useState(() => isPowerSaveEnabled());
+  const idleNow = useIdle();
   const [uiFont, setUiFont] = useState(() => localStorage.getItem('haizhe-font-ui') || 'noto-sans');
   const [lyricsFont, setLyricsFont] = useState(() => localStorage.getItem('haizhe-font-lyrics') || 'noto-serif');
   const [headingFont, setHeadingFont] = useState(() => localStorage.getItem('haizhe-font-heading') || 'noto-sans');
@@ -91,6 +98,12 @@ export const SettingsPage = memo(function SettingsPage() {
   const [pipBg, setPipBg] = useState(() => Number(localStorage.getItem('haizhe-pip-bg') || 0.75));
   const [pipColor, setPipColor] = useState(() => localStorage.getItem('haizhe-pip-color') || '#ff9eaf');
   const [pipSize, setPipSize] = useState(() => Number(localStorage.getItem('haizhe-pip-size') || 20));
+  const [pipLayout, setPipLayout] = useState(() => localStorage.getItem('haizhe-pip-layout') || 'classic');
+  // 逐字歌词（V15.39）
+  const [wordStats, setWordStats] = useState<{ total: number; cached: number; missing: number; lx_available: boolean } | null>(null);
+  const [wordBusy, setWordBusy] = useState(false);
+  const [wordMsg, setWordMsg] = useState('');
+  const wordStopRef = useRef(false);
   // 人声分离缓存
   const [stemsAvail, setStemsAvail] = useState(true);
   const [stemsItems, setStemsItems] = useState<StemItem[]>([]);
@@ -210,7 +223,42 @@ export const SettingsPage = memo(function SettingsPage() {
     api.getCacheOverview().then(setCacheOv).catch(() => {});
   }, []);
 
-  useEffect(() => { loadCache(); }, [loadCache]);
+  const loadWordStats = useCallback(() => {
+    api.wordLyricsStats().then(setWordStats).catch(() => {});
+  }, []);
+
+  useEffect(() => { loadCache(); loadWordStats(); }, [loadCache, loadWordStats]);
+
+  const toggleFillWords = async () => {
+    if (wordBusy) { wordStopRef.current = true; return; }
+    wordStopRef.current = false;
+    setWordBusy(true);
+    setWordMsg('正在匹配逐字歌词…');
+    let filled = 0, failed = 0;
+    try {
+      for (;;) {
+        if (wordStopRef.current) break;
+        const r = await api.fillWordLyrics(10);
+        filled += r.filled; failed += r.failed;
+        if (r.stats) setWordStats(r.stats);
+        setWordMsg(`本轮新增 ${filled} 首${failed ? ` · 未匹配 ${failed} 首` : ''}${r.remaining > 0 ? ` · 还剩 ${r.remaining} 首` : ''}`);
+        if (!r.checked || r.filled === 0) {
+          if (r.filled === 0 && r.failed > 0) {
+            setWordMsg(`已全部尝试：剩下 ${failed} 首暂未找到匹配的逐字版本（多为 Live/翻唱或平台无逐字）`);
+          }
+          break;
+        }
+        if (r.remaining <= 0) break;
+      }
+      if (wordStopRef.current) setWordMsg(`已停止 · 本次新增 ${filled} 首`);
+    } catch (e) {
+      setWordMsg('补齐失败：' + String((e as Error).message || e));
+    } finally {
+      setWordBusy(false);
+      loadWordStats();
+      loadCache();
+    }
+  };
 
   const clearCache = async (key: string, name: string) => {
     if (!window.confirm(`清理「${name}」缓存？只删除可再生数据，不会动音乐文件。`)) return;
@@ -301,31 +349,99 @@ export const SettingsPage = memo(function SettingsPage() {
 
   const selectImage = (area: BgArea, path: string) => setBg(prev => ({ ...prev, [area]: path }));
 
+  const areaAspect = (area: BgArea): number => {
+    try {
+      if (area === 'sidebar') {
+        const el = document.querySelector('aside');
+        if (el && el.clientWidth > 0) return el.clientWidth / el.clientHeight;
+      } else if (area === 'player') {
+        return window.innerWidth / Math.max(1, window.innerHeight);
+      } else {
+        const el = document.querySelector('main');
+        if (el && el.clientWidth > 0) return el.clientWidth / el.clientHeight;
+      }
+    } catch { /* ignore */ }
+    return 16 / 9;
+  };
+
+  const closeCrop = () => {
+    if (cropTask?.src.startsWith('blob:')) {
+      try { URL.revokeObjectURL(cropTask.src); } catch { /* ignore */ }
+    }
+    setCropTask(null);
+  };
+
+  const uploadBgBlob = async (area: BgArea, blob: Blob, name: string): Promise<BgItem> => {
+    setUploading(prev => ({ ...prev, [area]: true }));
+    try {
+      const res = await fetch(`${API_BASE}/api/bg-images/${area}?name=${encodeURIComponent(name)}`, {
+        method: 'POST', body: blob,
+      });
+      if (!res.ok) throw new Error(await res.text().catch(() => `上传失败 (${res.status})`));
+      const item: BgItem = await res.json();
+      setImageLists(prev => ({ ...prev, [area]: [...prev[area], item] }));
+      setBg(prev => ({ ...prev, [area]: item.path }));
+      return item;
+    } finally {
+      setUploading(prev => ({ ...prev, [area]: false }));
+    }
+  };
+
+  const confirmCrop = async (blob: Blob, name: string) => {
+    const task = cropTask;
+    if (!task) return;
+    try {
+      const item = await uploadBgBlob(task.area, blob, name);
+      // 重新裁剪旧自定义图：新图生效后删掉旧文件，避免列表越堆越多
+      if (task.replace?.custom && task.replace.file && task.replace.path !== item.path) {
+        await fetch(`${API_BASE}/api/bg-images/${task.area}/${encodeURIComponent(task.replace.file)}`, { method: 'DELETE' }).catch(() => {});
+        reloadImages(task.area);
+      }
+      closeCrop();
+    } catch (err) {
+      alert(`背景图保存失败：${(err as Error).message}`);
+      throw err;
+    }
+  };
+
+  const openCropExisting = async (area: BgArea, img: BgItem) => {
+    try {
+      const srcUrl = img.path.startsWith('/api/') ? `${API_BASE}${img.path}` : img.path;
+      const res = await fetch(srcUrl);
+      if (!res.ok) throw new Error(`读取原图失败 (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      setCropTask({
+        area, src: url, name: `${img.name || 'background'}-crop`,
+        aspect: areaAspect(area), replace: img,
+      });
+    } catch (err) {
+      alert(`无法裁剪这张图：${(err as Error).message}`);
+    }
+  };
+
+  const togglePowerSave = () => {
+    const v = !powerSave;
+    setPowerSaveState(v);
+    setPowerSaveEnabled(v);
+  };
+
   // 重新拉取某区域的图片列表
   const reloadImages = useCallback((area: BgArea) => {
     fetch(`${API_BASE}/api/bg-images/${area}`).then(r => r.json())
       .then((list: BgItem[]) => setImageLists(prev => ({ ...prev, [area]: list }))).catch(() => {});
   }, []);
 
-  const handleUpload = async (area: BgArea, e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUpload = (area: BgArea, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = ''; // 允许重复选择同一文件
     if (!file) return;
-    setUploading(prev => ({ ...prev, [area]: true }));
-    try {
-      const res = await fetch(`${API_BASE}/api/bg-images/${area}?name=${encodeURIComponent(file.name)}`, {
-        method: 'POST',
-        body: file,
-      });
-      if (!res.ok) throw new Error(await res.text().catch(() => `上传失败 (${res.status})`));
-      const item: BgItem = await res.json();
-      setImageLists(prev => ({ ...prev, [area]: [...prev[area], item] }));
-      setBg(prev => ({ ...prev, [area]: item.path })); // 上传后立即应用
-    } catch (err) {
-      alert(`背景图上传失败：${(err as Error).message}`);
-    } finally {
-      setUploading(prev => ({ ...prev, [area]: false }));
-    }
+    if (!file.type.startsWith('image/')) { alert('请选择图片文件'); return; }
+    // 先进入裁剪选区，确认后再上传（不直接传原图）
+    setCropTask({
+      area, src: URL.createObjectURL(file), name: file.name,
+      aspect: areaAspect(area),
+    });
   };
 
   const handleDeleteBg = async (area: BgArea, item: BgItem) => {
@@ -404,13 +520,13 @@ export const SettingsPage = memo(function SettingsPage() {
   );
 
   return (
-    <div className="flex-1 overflow-y-auto">
+    <div className="settings-scroll flex-1 overflow-y-auto mr-2.5">
       <div className="sticky top-0 z-10 glass border-b border-white/5 px-8 py-5 max-md:px-4">
         <h1 className="text-2xl font-bold max-md:text-xl">设置</h1>
         <p className="text-white/30 text-sm mt-0.5">外观 DIY</p>
       </div>
 
-      <div className="px-8 py-6 max-w-3xl space-y-8 max-md:px-4">
+      <div className="settings-grid px-6 py-5 max-w-[1180px] max-md:px-4">
 
         {/* ═══ 音乐目录 ═══ */}
         <section className="glass-light rounded-2xl p-5 space-y-3">
@@ -464,7 +580,7 @@ export const SettingsPage = memo(function SettingsPage() {
         </section>
 
         {/* ═══ 功能组件（可选依赖）═══ */}
-        <section className="glass-light rounded-2xl p-5 space-y-3">
+        <section className="settings-wide glass-light rounded-2xl p-5 space-y-3">
           <h2 className="text-lg font-semibold">🧩 功能组件<span className="text-white/25 text-sm font-normal ml-2">按需安装</span></h2>
           <p className="text-xs text-white/25 leading-relaxed">
             Python 依赖（人声分离 / 旋律）默认<b className="text-white/40">不随程序下载</b>，装在
@@ -678,7 +794,7 @@ export const SettingsPage = memo(function SettingsPage() {
         </section>
 
         {/* ═══ AI 接口密钥 ═══ */}
-        <section className="glass-light rounded-2xl p-5 space-y-3">
+        <section className="settings-wide glass-light rounded-2xl p-5 space-y-3">
           <h2 className="text-lg font-semibold">🔑 AI 接口密钥<span className="text-white/25 text-sm font-normal ml-2">可选</span></h2>
           <p className="text-xs text-white/25 leading-relaxed">
             双击底栏歌名搜「现场版 / 翻唱 / MV」时用。<b className="text-white/40">填 DeepSeek 一个就够</b>：
@@ -743,7 +859,7 @@ export const SettingsPage = memo(function SettingsPage() {
         </section>
 
         {/* ═══ 皮肤 ═══ */}
-        <section className="space-y-3">
+        <section className="settings-wide space-y-3">
           <h2 className="text-lg font-semibold">🎨 皮肤</h2>
           <p className="text-xs text-white/25 leading-relaxed">
             皮肤会同时改变主题色、弹层底色、按钮与选中态，不只是背景图。
@@ -775,17 +891,21 @@ export const SettingsPage = memo(function SettingsPage() {
         </section>
 
         {/* ═══ 背景图 ═══ */}
-        <section className="space-y-4">
+        <section className="settings-wide space-y-4">
           <h2 className="text-lg font-semibold">🖼️ 背景图</h2>
 
           {/* 横向三列预览 */}
           <div className="grid grid-cols-3 gap-4 max-md:grid-cols-1">
             {(['main', 'sidebar', 'player'] as BgArea[]).map(area => {
               const follow = area === 'sidebar' && bg.sidebar === FOLLOW;
-              const previewUrl = follow ? bg.main : bg[area];
+              const eff = follow ? bg.main : bg[area];
+              const isColor = isBgColor(eff);
+              const previewColor = bgColorValue(eff);
+              const colorVal = isBgColor(bg[area]) ? bgColorValue(bg[area]) : '#0f1424';
               // follow 时图片参数预览复用主图的（真实渲染行为一致）
               const a = follow ? dim.main : dim[area];
               const upd = (patch: Partial<BgAdjust>) => setDim(prev => ({ ...prev, [area]: { ...prev[area], ...patch } }));
+              const PRESETS = ['#070b18', '#0f1424', '#14201b', '#1d1322', '#221712', '#000000'];
               return (
               <div key={area} className="glass-light rounded-xl p-4 space-y-3">
                 <div className="flex items-center justify-between">
@@ -794,49 +914,74 @@ export const SettingsPage = memo(function SettingsPage() {
                     <button onClick={toggleFollow}
                       className={`px-2 py-1 rounded text-[11px] transition-colors ${
                         follow ? 'bg-[var(--accent)]/15 text-[var(--accent)]' : 'bg-white/5 text-white/30 hover:bg-white/10 hover:text-white/50'}`}
-                      title="侧边栏直接使用主背景图，交界处无缝融合">
+                      title="侧边栏直接使用主背景图/主背景色，交界处无缝融合">
                       {follow ? '🔗 跟随主背景' : '跟随主背景'}
                     </button>
                   )}
                 </div>
                 <div className="w-full aspect-video rounded-lg border border-white/10 overflow-hidden"
-                  style={{
-                    backgroundImage: `url('${previewUrl}')`,
+                  style={isColor ? { background: previewColor } : {
+                    backgroundImage: `url('${eff}')`,
                     backgroundSize: 'cover', backgroundPosition: 'center',
                     filter: `brightness(${1 - a.dim * 0.8}) contrast(${a.contrast ?? 1})${a.blur ? ` blur(${a.blur}px)` : ''}`,
                   }}
                 />
-                {/* 遮罩浓度 */}
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-white/30 w-11 shrink-0">{follow ? '遮罩' : '明暗'}</span>
-                  <input type="range" min={0.1} max={0.9} step={0.05} value={dim[area].dim}
-                    onChange={e => upd({ dim: Number(e.target.value) })}
-                    className="progress-bar flex-1"
-                    style={{ backgroundImage: `linear-gradient(to right, var(--accent) ${((dim[area].dim-0.1)/0.8)*100}%, rgba(255,255,255,0.06) ${((dim[area].dim-0.1)/0.8)*100}%)` }}
-                  />
-                </div>
-                {/* 对比度 */}
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-white/30 w-11 shrink-0">对比</span>
-                  <input type="range" min={0.6} max={1.6} step={0.05} value={dim[area].contrast ?? 1}
-                    onChange={e => upd({ contrast: Number(e.target.value) })}
-                    className="progress-bar flex-1"
-                    style={{ backgroundImage: `linear-gradient(to right, var(--accent) ${(((dim[area].contrast ?? 1)-0.6)/1)*100}%, rgba(255,255,255,0.06) ${(((dim[area].contrast ?? 1)-0.6)/1)*100}%)` }}
-                  />
-                </div>
-                {/* 模糊 */}
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-white/30 w-11 shrink-0">模糊</span>
-                  <input type="range" min={0} max={16} step={0.5} value={dim[area].blur ?? 0}
-                    onChange={e => upd({ blur: Number(e.target.value) })}
-                    className="progress-bar flex-1"
-                    style={{ backgroundImage: `linear-gradient(to right, var(--accent) ${((dim[area].blur ?? 0)/16)*100}%, rgba(255,255,255,0.06) ${((dim[area].blur ?? 0)/16)*100}%)` }}
-                  />
-                </div>
+                {isColor ? (
+                  <p className="text-[11px] text-white/30 leading-relaxed">纯色背景模式 · 不参与明暗/对比/模糊调节</p>
+                ) : (
+                  <>
+                    {/* 遮罩浓度 */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-white/30 w-11 shrink-0">{follow ? '遮罩' : '明暗'}</span>
+                      <input type="range" min={0.1} max={0.9} step={0.05} value={dim[area].dim}
+                        onChange={e => upd({ dim: Number(e.target.value) })}
+                        className="progress-bar flex-1"
+                        style={{ backgroundImage: `linear-gradient(to right, var(--accent) ${((dim[area].dim-0.1)/0.8)*100}%, rgba(255,255,255,0.06) ${((dim[area].dim-0.1)/0.8)*100}%)` }}
+                      />
+                    </div>
+                    {/* 对比度 */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-white/30 w-11 shrink-0">对比</span>
+                      <input type="range" min={0.6} max={1.6} step={0.05} value={dim[area].contrast ?? 1}
+                        onChange={e => upd({ contrast: Number(e.target.value) })}
+                        className="progress-bar flex-1"
+                        style={{ backgroundImage: `linear-gradient(to right, var(--accent) ${(((dim[area].contrast ?? 1)-0.6)/1)*100}%, rgba(255,255,255,0.06) ${(((dim[area].contrast ?? 1)-0.6)/1)*100}%)` }}
+                      />
+                    </div>
+                    {/* 模糊 */}
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-white/30 w-11 shrink-0">模糊</span>
+                      <input type="range" min={0} max={16} step={0.5} value={dim[area].blur ?? 0}
+                        onChange={e => upd({ blur: Number(e.target.value) })}
+                        className="progress-bar flex-1"
+                        style={{ backgroundImage: `linear-gradient(to right, var(--accent) ${((dim[area].blur ?? 0)/16)*100}%, rgba(255,255,255,0.06) ${((dim[area].blur ?? 0)/16)*100}%)` }}
+                      />
+                    </div>
+                  </>
+                )}
+                {/* 纯色背景（作为默认/兜底背景，可调任意颜色） */}
+                {!follow && (
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] text-white/30 w-11 shrink-0">纯色</span>
+                    <input type="color" value={colorVal} title="选择背景颜色"
+                      onChange={e => setBg(prev => ({ ...prev, [area]: makeBgColor(e.target.value) }))}
+                      className={`w-7 h-7 rounded cursor-pointer border-0 bg-transparent ${isColor ? 'ring-2 ring-[var(--accent)]/60' : ''}`}
+                    />
+                    {PRESETS.map(c => (
+                      <button key={c} title={c} onClick={() => setBg(prev => ({ ...prev, [area]: makeBgColor(c) }))}
+                        className={`w-5 h-5 rounded border transition-transform hover:scale-110 ${
+                          isColor && colorVal.toLowerCase() === c ? 'border-white ring-1 ring-[var(--accent)]/60' : 'border-white/15'}`}
+                        style={{ background: c }} />
+                    ))}
+                    {isColor && (
+                      <span className="text-[10px] text-[var(--accent)]/80 ml-auto">纯色使用中</span>
+                    )}
+                  </div>
+                )}
                 {/* 图片选择 + 上传（follow 模式下隐藏，图片跟随主页面） */}
                 {follow ? (
                   <p className="text-[11px] text-white/25 leading-relaxed">
-                    正在使用主页面背景，交界处无缝融合。再点一次"跟随主背景"可切回独立图片。
+                    正在跟随主背景（图片或纯色都会同步），交界处无缝融合。再点一次"跟随主背景"可切回独立设置。
                   </p>
                 ) : (
                 <div className="flex flex-wrap gap-1">
@@ -847,18 +992,22 @@ export const SettingsPage = memo(function SettingsPage() {
                           ? 'bg-[var(--accent)]/15 text-[var(--accent)] border border-[var(--accent)]/20'
                           : 'bg-white/5 text-white/30 hover:bg-white/10 hover:text-white/50'
                       }`}>
-                      <button onClick={() => selectImage(area, img.path)} className="px-2 py-1 max-w-[120px] truncate">
+                      <button onClick={() => selectImage(area, img.path)} className="px-2 py-1 max-w-[110px] truncate">
                         {img.custom ? '📌 ' : ''}{img.name.length > 10 ? img.name.slice(0, 9) + '…' : img.name}
                       </button>
                       {img.custom && img.file && (
-                        <button onClick={() => handleDeleteBg(area, img)} title="删除此自定义背景"
-                          className="px-1.5 py-1 text-white/20 hover:text-red-300 transition-colors">✕</button>
+                        <>
+                          <button onClick={() => openCropExisting(area, img)} title="裁剪此背景图（重新选择区域）"
+                            className="px-1 py-1 text-white/25 hover:text-white transition-colors">✂</button>
+                          <button onClick={() => handleDeleteBg(area, img)} title="删除此自定义背景"
+                            className="px-1.5 py-1 text-white/20 hover:text-red-300 transition-colors">✕</button>
+                        </>
                       )}
                     </span>
                   ))}
                   <label className="px-3 py-1 rounded text-[11px] cursor-pointer bg-white/5 text-white/35 hover:bg-white/10 hover:text-white/60 border border-dashed border-white/15 transition-colors"
-                    title="添加自定义背景图">
-                    {uploading[area] ? '上传中…' : '+ 添加'}
+                    title="添加自定义背景图（上传前可裁剪选区）">
+                    {uploading[area] ? '上传中…' : '+ 添加图片'}
                     <input type="file" accept="image/*" className="hidden"
                       onChange={e => handleUpload(area, e)} disabled={uploading[area]} />
                   </label>
@@ -870,7 +1019,7 @@ export const SettingsPage = memo(function SettingsPage() {
           </div>
 
           <p className="text-xs text-white/20 leading-relaxed">
-            明暗 = 整体压暗程度 · 对比 = 拉开图片明暗反差 · 模糊 = 背景糊化（文字与图同色时最有效）
+            明暗 = 整体压暗程度 · 对比 = 拉开图片明暗反差 · 模糊 = 背景糊化（文字与图同色时最有效） · 纯色可当可调色的默认背景；添加/✂ 可裁剪选区（拖选区移动、拖四角缩放、空白处拖拽重框）
           </p>
         </section>
 
@@ -886,7 +1035,31 @@ export const SettingsPage = memo(function SettingsPage() {
         {/* ═══ 桌面歌词悬浮窗样式 ═══ */}
         <section className="glass-light rounded-2xl p-5 space-y-4">
           <h2 className="text-lg font-semibold">🪟 桌面歌词悬浮窗</h2>
-          
+
+          {/* 外观版本 */}
+          <div>
+            <span className="text-xs text-white/40">外观版本</span>
+            <div className="grid grid-cols-3 gap-2 mt-1.5">
+              {([
+                ['classic', '经典双行', '磨砂胶囊 · 当前 + 下一句'],
+                ['minimal', '极简单行', '透明无底 · 只显示当前句'],
+                ['multi', '多行滚动', '居中五行 · 上下文滚动'],
+              ] as const).map(([id, name, desc]) => (
+                <button key={id}
+                  onClick={() => { setPipLayout(id); localStorage.setItem('haizhe-pip-layout', id); }}
+                  className={`text-left px-2.5 py-2 rounded-lg border transition-colors ${
+                    pipLayout === id
+                      ? 'border-[var(--accent)]/50 bg-[var(--accent)]/[0.08] text-white'
+                      : 'border-white/[0.06] bg-white/[0.02] text-white/40 hover:text-white/70 hover:bg-white/[0.04]'}`}>
+                  <span className="flex items-center justify-between text-xs font-medium">
+                    {name}<span className={`text-[10px] ${pipLayout === id ? 'text-[var(--accent)]' : 'text-white/15'}`}>{pipLayout === id ? '●' : '○'}</span>
+                  </span>
+                  <span className="block text-[10px] text-white/30 mt-0.5">{desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           {/* 背景深浅 */}
           <div className="flex items-center gap-3">
             <span className="text-xs text-white/40 w-16 shrink-0">背景深浅</span>
@@ -920,11 +1093,61 @@ export const SettingsPage = memo(function SettingsPage() {
           </div>
 
           {/* 预览 */}
-          <div className="rounded-xl overflow-hidden border border-white/10" style={{ background: `rgba(0,0,0,${pipBg})` }}>
-            <p className="text-center py-4 font-semibold transition-all"
-              style={{ color: pipColor, fontSize: pipSize + 'px', fontFamily: FONT_OPTIONS.find(f => f.id === lyricsFont)?.css, textShadow: `0 0 10px ${pipColor}44` }}>
-              预览效果 Preview
+          <div className={`rounded-xl overflow-hidden ${pipLayout === 'minimal' ? 'py-2' : 'border border-white/10'}`}
+            style={pipLayout === 'minimal' ? undefined : { background: `rgba(0,0,0,${pipBg})` }}>
+            {pipLayout === 'multi' ? (
+              <div className="py-3 flex flex-col items-center gap-0.5"
+                style={{ fontFamily: FONT_OPTIONS.find(f => f.id === lyricsFont)?.css }}>
+                <p className="text-[11px] opacity-20" style={{ color: pipColor }}>上一句歌词 Previous line</p>
+                <p className="text-[13px] opacity-40" style={{ color: pipColor }}>上一句歌词 Previous line</p>
+                <p className="font-semibold" style={{ color: pipColor, fontSize: pipSize + 'px', textShadow: `0 0 10px ${pipColor}44` }}>
+                  当前句歌词 Preview
+                </p>
+                <p className="text-[13px] opacity-40" style={{ color: pipColor }}>下一句歌词 Next line</p>
+                <p className="text-[11px] opacity-20" style={{ color: pipColor }}>下一句歌词 Next line</p>
+              </div>
+            ) : (
+              <p className="text-center py-4 font-semibold transition-all"
+                style={{ color: pipColor, fontSize: pipSize + 'px', fontFamily: FONT_OPTIONS.find(f => f.id === lyricsFont)?.css,
+                  textShadow: pipLayout === 'minimal' ? `0 2px 10px rgba(0,0,0,.75), 0 0 12px ${pipColor}44` : `0 0 10px ${pipColor}44` }}>
+                {pipLayout === 'minimal' ? '极简单行 Preview' : '预览效果 Preview'}
+              </p>
+            )}
+          </div>
+
+          {/* 逐字歌词（V15.39）：只写缓存，不改音频与 .lrc */}
+          <div className="rounded-lg border border-white/8 bg-white/[0.02] p-3 space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs text-white/70">🎤 逐字歌词（卡拉 OK 染色）</p>
+                <p className="text-[11px] text-white/35 mt-0.5">
+                  {wordStats
+                    ? (wordStats.missing > 0
+                      ? `已缓存 ${wordStats.cached} / ${wordStats.total} 首 · 还缺 ${wordStats.missing} 首`
+                      : `已缓存 ${wordStats.cached} / ${wordStats.total} 首 · 全部就绪`)
+                    : '读取中…'}
+                </p>
+              </div>
+              <button
+                onClick={toggleFillWords}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors shrink-0 ${
+                  wordBusy
+                    ? 'border-white/15 bg-white/5 text-white/60 hover:bg-white/10'
+                    : 'border-[var(--accent)]/40 bg-[var(--accent)]/10 text-[var(--accent)] hover:bg-[var(--accent)]/20'}`}>
+                {wordBusy ? '停止' : (wordStats && wordStats.missing === 0 ? '重新检查' : '补齐逐字歌词')}
+              </button>
+            </div>
+            {wordStats && wordStats.total > 0 && (
+              <div className="h-1 rounded-full bg-white/[0.06] overflow-hidden">
+                <div className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+                  style={{ width: `${Math.min(100, (wordStats.cached / wordStats.total) * 100)}%` }} />
+              </div>
+            )}
+            <p className="text-[11px] text-white/25 leading-relaxed">
+              优先读取 LX Music 本地歌词缓存（只读，版本与下载时完全对应），缺失时再联网匹配 QQ / 酷狗 / 网易云。
+              只写入 <span className="text-white/40">海蜇缓存/逐字歌词/</span>，不改动音频文件和 .lrc；删掉这个缓存目录即可完全还原。
             </p>
+            {wordMsg && <p className="text-[11px] text-white/45">{wordMsg}</p>}
           </div>
 
           {/* 锁定 */}
@@ -946,8 +1169,36 @@ export const SettingsPage = memo(function SettingsPage() {
           <p className="text-xs text-white/20">修改后需重新开启悬浮窗生效。歌词字体跟随上方「歌词字体」设置。</p>
         </section>
 
+        {/* ═══ 性能与省电（V15.40）═══ */}
+        <section className="settings-wide glass-light rounded-2xl p-5 space-y-3">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h2 className="text-lg font-semibold">⚡ 性能与省电</h2>
+              <p className="text-xs text-white/30 leading-relaxed mt-1">
+                主窗口失焦 / 最小化（例如全屏打游戏）时自动进入省电：暂停星空与界面动画、停止进度条/画布/逐字染色的刷新循环、关闭毛玻璃重算，并停止每 500ms 的界面时间重渲染。
+                <span className="text-white/45"> 音乐播放、音频解码和桌面歌词不受影响</span>，切回窗口立即恢复。
+              </p>
+            </div>
+            <button onClick={togglePowerSave} title="关闭后后台仍全速渲染，会更吃 CPU"
+              className={`shrink-0 w-11 h-6 rounded-full relative transition-colors ${powerSave ? 'bg-[var(--accent)]/70' : 'bg-white/12'}`}>
+              <span className={`absolute top-0.5 w-5 h-5 rounded-full bg-white transition-all ${powerSave ? 'left-[22px]' : 'left-0.5'}`} />
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className={`px-2 py-1 rounded-md border ${
+              !powerSave ? 'border-white/10 bg-white/[0.03] text-white/35'
+                : idleNow ? 'border-[var(--accent)]/30 bg-[var(--accent)]/10 text-[var(--accent)]'
+                  : 'border-emerald-400/25 bg-emerald-400/[0.06] text-emerald-300/80'}`}>
+              {!powerSave ? '省电已关闭' : idleNow ? '● 当前：后台省电中' : '● 当前：前台活跃'}
+            </span>
+            <span className="px-2 py-1 rounded-md bg-white/[0.03] text-white/30">省电时 CPU 占用接近 0</span>
+            <span className="px-2 py-1 rounded-md bg-white/[0.03] text-white/30">已移除常驻星空动画</span>
+            <span className="px-2 py-1 rounded-md bg-white/[0.03] text-white/30">列表行屏幕外不渲染</span>
+          </div>
+        </section>
+
         {/* ═══ 缓存总览 ═══ */}
-        <section className="glass-light rounded-2xl p-5 space-y-3">
+        <section className="settings-wide glass-light rounded-2xl p-5 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <h2 className="text-lg font-semibold">🗂 缓存总览</h2>
             <div className="flex items-center gap-2">
@@ -1000,7 +1251,7 @@ export const SettingsPage = memo(function SettingsPage() {
         </section>
 
         {/* ═══ 人声分离缓存 ═══ */}
-        <section className="glass-light rounded-2xl p-5 space-y-4">
+        <section className="settings-wide glass-light rounded-2xl p-5 space-y-4">
           <h2 className="text-lg font-semibold">🎤 人声分离缓存</h2>
           {!stemsAvail ? (
             <p className="text-xs text-white/30 leading-relaxed">
@@ -1099,6 +1350,18 @@ export const SettingsPage = memo(function SettingsPage() {
           恢复全部默认
         </button>
       </div>
+
+      {cropTask && (
+        <BgCropModal
+          key={`${cropTask.area}-${cropTask.src}`}
+          src={cropTask.src}
+          fileName={cropTask.name}
+          areaName={LABELS[cropTask.area]}
+          areaAspect={cropTask.aspect}
+          onCancel={closeCrop}
+          onConfirm={confirmCrop}
+        />
+      )}
     </div>
   );
 });

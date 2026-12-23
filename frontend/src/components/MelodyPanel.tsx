@@ -10,6 +10,7 @@ import type { RefObject } from 'react';
 import { api } from '../api';
 import { DepsMissing } from './DepsMissing';
 import { usePlayer } from '../store';
+import { useIdle } from '../power';
 import type { MelodyData } from '../types';
 
 const W = 760;
@@ -58,6 +59,7 @@ export function MelodyPanel({ songId, songTitle, onClose, anchorRef }: {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const { state } = usePlayer();
+  const idle = useIdle();
 
   // 播放时间：store 的 TIME 是 500ms 节流的（timeupdate 4x/s 再降到 2Hz），
   // 直接读会一跳一跳。这里记下"上次时间 + 当时的墙钟"，rAF 里按经过时间插值。
@@ -280,11 +282,11 @@ export function MelodyPanel({ songId, songTitle, onClose, anchorRef }: {
       if (txt !== lineRef.current) { lineRef.current = txt; setLineText(txt); }
       if (live !== noteRef.current) { noteRef.current = live; setNowNote(live); }
 
-      raf = requestAnimationFrame(draw);
+      if (!idle) raf = requestAnimationFrame(draw);
     };
-    raf = requestAnimationFrame(draw);
+    if (idle) draw(); else raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [ready]);
+  }, [ready, idle]);
 
   const panel = (
     <div ref={wrapRef}

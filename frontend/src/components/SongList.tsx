@@ -4,7 +4,6 @@
 // 如果跟页面一起渲染，700+ 行会跟着重渲染（V10.1 的教训）。
 
 import { memo, useCallback, useMemo, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
 import type { Song } from '../types';
 import { CoverThumbnail } from './Sidebar';
 import { useLibrary } from '../libraryStore';
@@ -30,21 +29,18 @@ const SongRow = memo(function SongRow({
   const isFav = favorites.has(song.id);
 
   return (
-    <motion.div
-      initial={{ opacity: 0, x: -8 }}
-      animate={{ opacity: 1, x: 0 }}
-      transition={{ delay: Math.min(index * 0.005, 0.5) }}
+    <div
       onClick={handleClick}
-      className={`flex items-center gap-4 p-2.5 rounded-xl cursor-pointer transition-all duration-200 group hover:bg-white/5 ${
+      className={`song-row flex items-center gap-4 p-2.5 rounded-xl cursor-pointer transition-all duration-200 group hover:bg-white/5 ${
         isCurrent ? 'bg-white/8' : ''
       }`}
     >
       <div className="w-7 text-center shrink-0">
         {isCurrent && isPlaying ? (
           <div className="flex items-center justify-center gap-[2px] h-4">
-            <span className="w-[3px] bg-[var(--accent)] rounded-full animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 8, animationDelay: '0s' }} />
-            <span className="w-[3px] bg-[var(--accent)] rounded-full animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, animationDelay: '0.15s' }} />
-            <span className="w-[3px] bg-[var(--accent)] rounded-full animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 5, animationDelay: '0.3s' }} />
+            <span className="w-[3px] bg-[var(--accent)] rounded-full origin-bottom animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, transform: 'scaleY(0.45)', animationDelay: '0s' }} />
+            <span className="w-[3px] bg-[var(--accent)] rounded-full origin-bottom animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, transform: 'scaleY(0.9)', animationDelay: '0.15s' }} />
+            <span className="w-[3px] bg-[var(--accent)] rounded-full origin-bottom animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, transform: 'scaleY(0.3)', animationDelay: '0.3s' }} />
           </div>
         ) : (
           <span className="text-xs text-white/15 group-hover:hidden">{index + 1}</span>
@@ -83,7 +79,7 @@ const SongRow = memo(function SongRow({
       <span className="text-xs text-white/15 shrink-0 max-md:hidden">{formatDuration(song.duration)}</span>
 
       {menuAt && <SongMenu song={song} anchor={menuAt} onClose={() => setMenuAt(null)} />}
-    </motion.div>
+    </div>
   );
 });
 
@@ -130,7 +126,7 @@ export const SongListContent = memo(function SongListContent({
           </div>
         </div>
       ))}
-      <style>{`@keyframes eq { 0%,100%{height:4px} 50%{height:16px} }`}</style>
+      <style>{`@keyframes eq { 0%,100%{transform:scaleY(.35)} 50%{transform:scaleY(1)} }`}</style>
     </div>
   );
 });

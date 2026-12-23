@@ -263,7 +263,7 @@ export const CoverThumbnail = memo(function CoverThumbnail({ songId, size = 56, 
           src={`${api.coverUrl(songId, 150)}${forceReload ? `#r=${forceReload}` : ''}`}
           alt=""
           loading={eager ? 'eager' : 'lazy'}
-          {...(eager ? { fetchpriority: 'high' as const } : {})}
+          {...(eager ? { fetchPriority: 'high' as const } : {})}
           className="w-full h-full object-cover"
           onLoad={() => setImgState('ok')}
           onError={() => setImgState('error')}

@@ -23,23 +23,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
-REM -- [2/4] port 8765 --
+REM -- [2/4] port 18765 --
 REM Ask "is our own backend already running?" first: reuse it instead of
 REM taskkilling whatever happens to hold the port (that used to kill unrelated apps).
 set "REUSE=0"
 if "%HAVE_CURL%"=="1" (
-    curl -s -m 2 http://127.0.0.1:8765/api/status >nul 2>&1
+    curl -s -m 2 http://127.0.0.1:18765/api/status >nul 2>&1
     if not errorlevel 1 set "REUSE=1"
 )
 
 if "%REUSE%"=="1" (
-    echo [i] Backend already running on 8765 - reusing it.
+    echo [i] Backend already running on 18765 - reusing it.
 ) else (
     set "OCCUPIED="
-    for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":8765" ^| findstr "LISTENING"') do set "OCCUPIED=%%a"
+    for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":18765" ^| findstr "LISTENING"') do set "OCCUPIED=%%a"
     if defined OCCUPIED (
         echo.
-        echo [!] Port 8765 is occupied by PID %OCCUPIED%, but it does not answer as HaiZhe backend.
+        echo [!] Port 18765 is occupied by PID %OCCUPIED%, but it does not answer as HaiZhe backend.
         echo     Close that program, or run:  taskkill /f /pid %OCCUPIED%
         echo.
         pause

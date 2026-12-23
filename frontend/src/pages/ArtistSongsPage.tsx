@@ -139,9 +139,9 @@ export const ArtistSongsPage = memo(function ArtistSongsPage() {
                 <div className="w-7 text-center shrink-0">
                   {isCurrent(song) && state.isPlaying ? (
                     <div className="flex items-center justify-center gap-[2px] h-4">
-                      <span className="w-[3px] bg-[var(--accent)] rounded-full animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 8, animationDelay: '0s' }} />
-                      <span className="w-[3px] bg-[var(--accent)] rounded-full animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, animationDelay: '0.15s' }} />
-                      <span className="w-[3px] bg-[var(--accent)] rounded-full animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 5, animationDelay: '0.3s' }} />
+                      <span className="w-[3px] bg-[var(--accent)] rounded-full origin-bottom animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, transform: 'scaleY(0.45)', animationDelay: '0s' }} />
+                      <span className="w-[3px] bg-[var(--accent)] rounded-full origin-bottom animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, transform: 'scaleY(0.9)', animationDelay: '0.15s' }} />
+                      <span className="w-[3px] bg-[var(--accent)] rounded-full origin-bottom animate-[eq_0.5s_ease-in-out_infinite]" style={{ height: 14, transform: 'scaleY(0.3)', animationDelay: '0.3s' }} />
                     </div>
                   ) : (
                     <span className="text-xs text-white/15 group-hover:hidden">{i + 1}</span>
@@ -162,7 +162,7 @@ export const ArtistSongsPage = memo(function ArtistSongsPage() {
         )}
       </div>
 
-      <style>{`@keyframes eq { 0%,100%{height:4px} 50%{height:16px} }`}</style>
+      <style>{`@keyframes eq { 0%,100%{transform:scaleY(.35)} 50%{transform:scaleY(1)} }`}</style>
     </div>
   );
 });

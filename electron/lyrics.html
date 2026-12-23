@@ -9,6 +9,7 @@
     --fs: 22px;          /* 当前行字号 */
     --fit: 1;            /* 超长句时整体缩放系数（1 = 不缩） */
     --rowH: 34px;        /* 每行固定高度 */
+    --rows: 2;           /* 视口可见行数：经典 2 / 极简 1 / 多行 5 */
     --pip-color: #ff9eaf;
     --pip-bg: rgba(0,0,0,0.75);
     --pip-border: rgba(255,255,255,0.08);
@@ -24,7 +25,7 @@
   }
   #lyrics {
     position: relative;
-    padding:8px 20px;
+    padding:8px 22px;
     border-radius:14px;
     background-color: var(--pip-bg);
     border: 1px solid var(--pip-border);
@@ -34,7 +35,7 @@
   }
   /* 视口只露出 2 行：当前行 + 下一句 */
   #wrap {
-    height: calc(var(--rowH) * 2);
+    height: calc(var(--rowH) * var(--rows));
     overflow: hidden;
     position: relative;
     -webkit-mask-image: linear-gradient(180deg, #000 84%, transparent 100%);
@@ -90,14 +91,68 @@
   body.locked.hint #hot:hover #lock { opacity:.95; pointer-events:auto; }
   body.locked { -webkit-app-region: no-drag; }
 
+  /* ── 极简单行（V15.37）：无底无框，只留当前句 + 阴影 ── */
+  body[data-layout="classic"] { --rows: 2; }
+  body[data-layout="minimal"] { --rows: 1; }
+  body[data-layout="multi"]   { --rows: 5; }
+
+  body[data-layout="minimal"] #lyrics {
+    padding: 6px 20px;
+    border-radius: 12px;
+    background-color: transparent !important;
+    background-image: none !important;
+    border-color: transparent !important;
+    box-shadow: 0 3px 12px -6px rgba(0,0,0,.55) !important;
+  }
+  body[data-layout="minimal"] #wrap {
+    height: var(--rowH);
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  body[data-layout="minimal"] .row:not(.on) {
+    opacity: 0 !important;
+  }
+  body[data-layout="minimal"] .row.on {
+    font-size: calc(var(--fs) * var(--fit));
+    text-shadow: 0 2px 14px rgba(0,0,0,.88), 0 0 18px var(--pip-glow), 0 0 2px var(--pip-glow);
+  }
+
+  /* ── 多行（V15.38）：磨砂底板 + 上下文五行，当前句居中，上下渐隐 ── */
+  body[data-layout="multi"] #lyrics { padding: 10px 24px; }
+  body[data-layout="multi"] #wrap {
+    -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 20%, #000 80%, transparent 100%);
+    mask-image: linear-gradient(180deg, transparent 0%, #000 20%, #000 80%, transparent 100%);
+  }
+  body[data-layout="multi"] .row {
+    opacity: .38;
+    font-size: calc(var(--fs) * 0.72 * var(--fit));
+  }
+  body[data-layout="multi"] .row.on {
+    opacity: 1;
+    font-size: calc(var(--fs) * var(--fit));
+  }
+
   .row.on {
     font-size: calc(var(--fs) * var(--fit));
     opacity:1;
     text-shadow: 0 0 12px var(--pip-glow), 0 0 2px var(--pip-glow);
   }
+
+  /* ── 逐字歌词（V15.39）：未唱字半透明，已唱字实色，当前字按进度染色 ── */
+  .line-text { display:inline-block; white-space:nowrap; }
+  .kw { opacity:.38; }
+  .kw.sung { opacity:1; }
+  .kw.cur {
+    opacity:1;
+    background-image: linear-gradient(90deg, var(--pip-color) calc(var(--p, 0) * 100%), rgba(255,255,255,.28) 0);
+    -webkit-background-clip:text;
+    background-clip:text;
+    color:transparent;
+    text-shadow:none;
+  }
 </style>
 </head>
-<body>
+<body data-layout="classic">
 <div id="lyrics">
   <div id="hot" aria-hidden="false"><button id="lock" title="锁定">🔒</button></div>
   <div id="wrap">
@@ -123,7 +178,13 @@ const lyricBox = document.getElementById('lyrics');
 
 const slots = new Map();   // 行号 -> 元素
 let curIdx = null;         // 当前演唱到的行号
+let layout = 'classic';    // classic | minimal | multi
 let rowH = 34;
+
+/** 视口行数：经典 2、极简 1、多行 5 */
+function rowCount() {
+  return layout === 'minimal' ? 1 : layout === 'multi' ? 5 : 2;
+}
 
 function readRowH() {
   const v = parseFloat(getComputedStyle(root).getPropertyValue('--rowH'));
@@ -144,11 +205,11 @@ function slot(i) {
 }
 
 /** 行高变了（改字号）：所有行重新贴一次位置，再重新对齐舞台 */
-function layout() {
+function layoutRows() {
   rowH = readRowH();
   for (const [i, el] of slots) el.style.top = (i * rowH) + 'px';
   stage.style.transition = 'none';
-  stage.style.transform = `translateY(${-(curIdx ?? 0) * rowH}px)`;
+  stage.style.transform = `translateY(${(centerRow() - (curIdx ?? 0)) * rowH}px)`;
   void stage.offsetHeight;
   stage.style.transition = 'transform .46s cubic-bezier(.25,.8,.35,1)';
 }
@@ -166,12 +227,19 @@ function fitWidth() {
   const fsCss = getComputedStyle(root).getPropertyValue('--fs').trim() || '22px';
   let w = 0;
   for (const [i, el] of slots) {
-    if (i !== curIdx && i !== curIdx + 1) continue;
     if (!el.textContent) continue;
+    if (layout === 'minimal') {
+      if (i !== curIdx) continue;
+    } else if (layout === 'classic') {
+      if (i !== curIdx && i !== curIdx + 1) continue;
+    } else if (curIdx !== null && (i < curIdx - 2 || i > curIdx + 2)) {
+      continue;                                    // 多行：只按可见的 5 行量宽
+    }
     const cs = getComputedStyle(el);
     meas.style.fontFamily = cs.fontFamily;
     meas.style.fontSize = fsCss;
     meas.style.fontWeight = cs.fontWeight;
+    meas.style.letterSpacing = cs.letterSpacing;
     meas.textContent = el.textContent;
     w = Math.max(w, meas.offsetWidth);
   }
@@ -180,7 +248,7 @@ function fitWidth() {
   const SCREEN_MAX = Math.min((window.screen && screen.availWidth ? screen.availWidth : 1200) - 24, 1400);
   // 超长句：窗口先撑到屏幕宽；还放不下就整体缩字号（保留大小字号比例）
   // ⚠️ 内边距（46）不参与缩放：只缩文字，否则盒子会比文字还窄、反而被截断
-  const PAD = 46;
+  const PAD = 72;                 // 比实际 padding 多留 16px/侧，防阴影和字宽误差裁字
   const slack = SCREEN_MAX - PAD;                 // 留给文字的最大宽度
   const fit = w > slack ? Math.max(0.45, slack / w) : 1;
   const boxW = Math.max(150, Math.min(SCREEN_MAX, Math.round(w * fit) + PAD));
@@ -190,7 +258,7 @@ function fitWidth() {
     root.style.setProperty('--fit', String(fit));
     const fsPx = parseFloat(fsCss) || 22;
     root.style.setProperty('--rowH', Math.round(fsPx * 1.5 * fit) + 'px');
-    layout();                                     // 行高变了，重新贴位置
+    layoutRows();                                     // 行高变了，重新贴位置
   }
   if (boxW !== lastBoxW) {
     lastBoxW = boxW;
@@ -208,31 +276,120 @@ function reportSize() {
   });
 }
 
-function apply(idx, text, next, next2) {
+/** 当前行要落在视口第几行：经典/极简=顶行，多行=正中行 */
+function centerRow() {
+  return layout === 'multi' ? Math.floor(rowCount() / 2) : 0;
+}
+
+// ── 逐字染色状态（V15.39）──
+let karaoke = null;      // { segs:[{t,d,el}], baseTime, baseAt, playing }
+let karaokeRaf = 0;
+let karaokeSig = '';
+
+function stopKaraoke() {
+  if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = 0; }
+  karaoke = null;
+}
+function paintKaraoke() {
+  if (!karaoke) return;
+  let now = karaoke.baseTime;
+  if (karaoke.playing) now += (performance.now() - karaoke.baseAt) / 1000;
+  for (const s of karaoke.segs) {
+    let cls = 'kw';
+    if (now >= s.t + s.d) cls = 'kw sung';
+    else if (now >= s.t) cls = 'kw cur';
+    if (s.el.className !== cls) s.el.className = cls;
+    if (cls === 'kw cur') {
+      const p = s.d > 0 ? Math.max(0, Math.min(1, (now - s.t) / s.d)) : 0;
+      s.el.style.setProperty('--p', p.toFixed(3));
+    }
+  }
+}
+function karaokeLoop() {
+  karaokeRaf = 0;
+  if (!karaoke || !karaoke.playing) { paintKaraoke(); return; }
+  paintKaraoke();
+  karaokeRaf = requestAnimationFrame(karaokeLoop);
+}
+
+function apply(idx, text, next, next2, before, after, meta) {
+  // 逐字数据：拼接文本必须与行文本一致，否则退回普通整行（防错位）
+  let kWords = [];
+  if (idx >= 0 && meta && Array.isArray(meta.words) && meta.words.length) {
+    const joined = meta.words.map(w => String(w.text == null ? '' : w.text)).join('');
+    if (joined.trim() === String(text).trim()) kWords = meta.words;
+  }
+  const sig = kWords.length
+    ? [idx, kWords.length, kWords[0].t, kWords[0].text, kWords[kWords.length - 1].t, kWords[kWords.length - 1].text].join('|')
+    : '';
+
   // 1) 内容写进各自行号对应的元素里（写一次就不再动）
   if (idx >= 0) {
     // 开始唱之后，"等待播放"那一行要清掉，否则它会压在第 0 行下面
     const waiting = slots.get(-1);
     if (waiting) { waiting.remove(); slots.delete(-1); }
-    const cur = slot(idx);
-    if (cur.textContent !== text) cur.textContent = text;
-    if (next) { const e = slot(idx + 1); if (e.textContent !== next) e.textContent = next; }
-    if (next2) { const e = slot(idx + 2); if (e.textContent !== next2) e.textContent = next2; }
+    const map = new Map();
+    map.set(idx, text);
+    if (next) map.set(idx + 1, next);
+    if (next2) map.set(idx + 2, next2);
+    // 多行版需要上下文：前后各补 3~4 行（旧版载荷没有这两个字段也不受影响）
+    const beforeArr = Array.isArray(before) ? before : [];
+    const afterArr = Array.isArray(after) ? after : [];
+    beforeArr.forEach((t, k) => { if (t) map.set(idx - 1 - k, t); });
+    afterArr.forEach((t, k) => { if (t) map.set(idx + 1 + k, t); });
+    // 当前行：有逐字数据就拆成字/词 span（同一行不重复重建，避免动画重置）
+    if (kWords.length) {
+      const e = slot(idx);
+      if (sig !== karaokeSig || !e.querySelector('.line-text')) {
+        e.textContent = '';
+        const wrap = document.createElement('span');
+        wrap.className = 'line-text';
+        const segs = kWords.map(w => {
+          const sp = document.createElement('span');
+          sp.className = 'kw';
+          sp.textContent = String(w.text == null ? '' : w.text);
+          wrap.appendChild(sp);
+          return { t: Number(w.t) || 0, d: Number(w.d) || 0, el: sp };
+        });
+        e.appendChild(wrap);
+        karaoke = { segs, baseTime: 0, baseAt: performance.now(), playing: false };
+        karaokeSig = sig;
+      }
+    } else {
+      const e = slots.get(idx);
+      if (e && (e.textContent !== text || e.firstElementChild)) e.textContent = text;
+      if (karaoke) { stopKaraoke(); karaokeSig = ''; }
+    }
+    // 其余行（上一句/下一句/上下文）保持纯文本；若之前当当前行时拆过 span，这里还原
+    for (let i = idx - 3; i <= idx + 4; i++) {
+      if (i === idx) continue;
+      const t = map.get(i);
+      const e = slots.get(i);
+      if (t !== undefined) {
+        const el = e || slot(i);
+        if (el.firstElementChild) el.textContent = t;
+        else if (el.textContent !== t) el.textContent = t;
+      } else if (e && e.textContent) {
+        e.textContent = '';
+      }
+    }
   } else {
     // 还没唱到第一句（切歌后 idx 会回到 -1，顺手把上一首的行清干净）
     if ([...slots.keys()].some(i => i >= 0)) {
       for (const [i, el] of slots) { if (i >= 0) { el.remove(); slots.delete(i); } }
     }
     let e = slots.get(-1);
-    if (!e) { e = document.createElement('div'); e.className = 'row'; e.style.top = '0px'; stage.appendChild(e); slots.set(-1, e); }
+    if (!e) { e = document.createElement('div'); e.className = 'row'; e.style.top = (-rowH) + 'px'; stage.appendChild(e); slots.set(-1, e); }
     if (e.textContent !== text) e.textContent = text;
+    if (karaoke) stopKaraoke();
+    karaokeSig = '';
   }
 
   // 2) 只把"当前行号"那一行点亮
   for (const [i, el] of slots) el.classList.toggle('on', i === idx);
 
-  // 3) 平移舞台，让当前行落到视口顶部
-  const target = -(idx < 0 ? 0 : idx) * rowH;
+  // 3) 平移舞台，让当前行落到视口的目标行
+  const target = (centerRow() - idx) * rowH;
   if (curIdx !== idx) {
     // 相邻句才滑动；拖动进度条跳很远时直接落位，否则会划过一长串歌词
     const far = curIdx !== null && Math.abs(idx - curIdx) > 2;
@@ -241,6 +398,19 @@ function apply(idx, text, next, next2) {
     if (far) { void stage.offsetHeight; stage.style.transition = 'transform .46s cubic-bezier(.25,.8,.35,1)'; }
   }
   curIdx = idx;
+
+  // 4) 逐字进度：以每次载荷里的播放时间为基准，用 rAF 外推（400ms 一次校正）
+  if (karaoke && kWords.length) {
+    karaoke.baseTime = meta && typeof meta.time === 'number' ? meta.time : 0;
+    karaoke.baseAt = performance.now();
+    karaoke.playing = !!(meta && meta.playing);
+    if (karaoke.playing) {
+      if (!karaokeRaf) karaokeRaf = requestAnimationFrame(karaokeLoop);
+    } else {
+      if (karaokeRaf) { cancelAnimationFrame(karaokeRaf); karaokeRaf = 0; }
+      paintKaraoke();
+    }
+  }
 
   prune();
   fitWidth();
@@ -281,7 +451,7 @@ ipcRenderer.on('lyric-lock-hint', (_e, show) => {
 
 ipcRenderer.on('lyric-data', (_e, d) => {
   const idx = typeof d.idx === 'number' ? d.idx : -1;
-  apply(idx, d.text || '♪', d.next || '', d.next2 || '');
+  apply(idx, d.text || '♪', d.next || '', d.next2 || '', d.before, d.after, d);
 });
 
 // 皮肤点缀贴图（与主窗口同一套内联 SVG：海洋=气泡+浪花+小鱼，森林=枝叶+光点）
@@ -291,6 +461,16 @@ const DECOR = {
 };
 
 ipcRenderer.on('lyric-config', (_e, cfg) => {
+  if (cfg.layout) {
+    const nextLayout = cfg.layout === 'minimal' ? 'minimal' : cfg.layout === 'multi' ? 'multi' : 'classic';
+    if (nextLayout !== layout) {
+      layout = nextLayout;
+      document.body.dataset.layout = layout;
+      layoutRows();
+      fitWidth();
+      reportSize();
+    }
+  }
   if (cfg.bgDark !== undefined) {
     root.style.setProperty('--pip-bg', `rgba(0,0,0,${cfg.bgDark})`);
   }
@@ -301,7 +481,7 @@ ipcRenderer.on('lyric-config', (_e, cfg) => {
   if (cfg.fontSize) {
     root.style.setProperty('--fs', cfg.fontSize + 'px');
     root.style.setProperty('--rowH', Math.round(cfg.fontSize * 1.5) + 'px');
-    layout();
+    layoutRows();
     fitWidth();
     reportSize();
   }

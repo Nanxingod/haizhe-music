@@ -49,17 +49,23 @@ export function applyBgStyle(
   const follow = area === 'sidebar' && opts?.followMain;
   const filter = `brightness(${1 - adj.dim * 0.8}) contrast(${adj.contrast ?? 1})`
     + (adj.blur ? ` blur(${adj.blur}px)` : '');
+  // V15.40: 支持纯色背景（值形如 color:#rrggbb）；与图片共用一套 bg 配置与 follow 逻辑
+  const color = isBgColor(url) ? bgColorValue(url) : '';
 
   let css: string;
   if (area === 'main') {
-    css = `body::before { background-image: url('${url}') !important; filter: ${filter} !important; }`;
+    css = color
+      ? `body::before { background-image: none !important; background: ${color} !important; filter: none !important; }`
+      : `body::before { background-image: url('${url}') !important; filter: ${filter} !important; }`;
   } else if (area === 'sidebar') {
     if (follow) {
       // 跟随模式：禁用侧边栏自己的图片层，body::before 主背景直接透出。
       // 同一张图的同一个渲染结果（连 filter/blurl/cover 几何都完全一致）= 绝对无缝。
       // 不用 background-attachment:fixed 复刻——主背景盒子带 -30px 扩边（blur 防露边），
       // 两边 cover 缩放基准不同会产生约 5% 的"放大"错位。
-      css = `.sidebar-bg::before { background-image: none !important; }`;
+      css = `.sidebar-bg::before { background-image: none !important; background: transparent !important; }`;
+    } else if (color) {
+      css = `.sidebar-bg::before { background-image: none !important; background: ${color} !important; filter: none !important; }`;
     } else {
       css = `.sidebar-bg::before { background-image: url('${url}') !important; filter: ${filter} !important; }`;
     }
@@ -70,9 +76,22 @@ export function applyBgStyle(
     const right = follow ? 0 : Math.max(0.15, d - 0.12);
     css += `.sidebar-bg::after { background: linear-gradient(to right, rgba(8,8,22,${left}) 0%, rgba(8,8,22,${mid}) 55%, rgba(8,8,22,${right}) 100%) !important; }`;
   } else {
-    css = `.player-bg::before { background-image: url('${url}') !important; filter: ${filter} !important; }`;
+    css = color
+      ? `.player-bg::before { background-image: none !important; background: ${color} !important; filter: none !important; }`
+      : `.player-bg::before { background-image: url('${url}') !important; filter: ${filter} !important; }`;
   }
   el.textContent = css;
+}
+
+/** 背景配置值是否为纯色（color:#rrggbb） */
+export function isBgColor(v: string | null | undefined): boolean {
+  return !!v && /^color:#[0-9a-fA-F]{6}$/.test(v);
+}
+export function bgColorValue(v: string | null | undefined): string {
+  return isBgColor(v) ? String(v).slice(6) : '#0c1220';
+}
+export function makeBgColor(hex: string): string {
+  return `color:${/^#[0-9a-fA-F]{6}$/.test(hex) ? hex.toLowerCase() : '#0c1220'}`;
 }
 
 /** 默认配置：新装机侧边栏即跟随主背景（整 APP 一张图） */

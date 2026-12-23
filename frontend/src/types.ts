@@ -16,9 +16,17 @@ export interface Artist {
   cover_song_id: string | null;
 }
 
+export interface LyricsWord {
+  t: number;          // 绝对开始时间（秒）
+  d: number;          // 持续时长（秒）
+  text: string;
+}
+
 export interface LyricsLine {
   time: number;
   text: string;
+  d?: number;               // 行时长（秒），仅逐字歌词带
+  words?: LyricsWord[];     // 逐字时间轴，仅逐字歌词带
 }
 
 export interface Lyrics {
@@ -26,6 +34,8 @@ export interface Lyrics {
   ti: string | null;
   ar: string | null;
   al: string | null;
+  word?: boolean;
+  source?: string | null;
 }
 
 export interface SearchResult {

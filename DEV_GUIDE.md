@@ -66,13 +66,13 @@ electron/    1 个 main.js + preload + lyrics.html ≈ 15 KB
 ┌─────────────────────────────────────────────────────────────┐
 │ Electron 主进程 (electron/main.js)                            │
 │   ├─ 单实例锁 + 端口清场                                       │
-│   ├─ spawn → Python 后端   (backend/main.py, :8765)          │
+│   ├─ spawn → Python 后端   (backend/main.py, :18765)          │
 │   ├─ spawn → Vite 前端     (frontend, :5173)                 │
 │   ├─ BrowserWindow  → 加载 http://localhost:5173              │
 │   └─ BrowserWindow  → 加载 electron/lyrics.html（桌面歌词窗）  │
 └─────────────────────────────────────────────────────────────┘
                               │
-        前端 /api/* 请求经 Vite proxy 转发到 :8765
+        前端 /api/* 请求经 Vite proxy 转发到 :18765
 ```
 
 关键点：**前端永远用相对路径 `/api/...`**（见 `frontend/src/api.ts` 的 `const BASE = ''`），由 Vite 的 proxy 转发。这样打包成 Electron 后即使端口变化也不用改代码。
@@ -83,7 +83,7 @@ electron/    1 个 main.js + preload + lyrics.html ≈ 15 KB
 
 | 项 | 值 | 配置位置 |
 |----|-----|----------|
-| 后端端口 | 8765 | `backend/main.py` 末尾 `uvicorn.run(..., port=8765)` |
+| 后端端口 | 18765 | `backend/main.py` 末尾 `uvicorn.run(..., port=18765)` |
 | 前端端口 | 5173 | Vite 默认，`vite.config.ts` 里配 proxy |
 | 音乐目录 | 运行时可切换 | `backend/config.json` 的 `music_dir` |
 | 封面缓存 | `<音乐目录>/海蜇缓存/封面/` | `scanner.COVER_CACHE_DIR` |
@@ -97,7 +97,7 @@ start-desktop.vbs （纯 ASCII，无窗口）
   └─ wscript 启动 electron
        └─ electron/main.js
             ├─ app.requestSingleInstanceLock()  失败则聚焦已有窗口并退出
-            ├─ killPortOccupants()              清掉 8765/5173 上的残留进程
+            ├─ killPortOccupants()              清掉 18765/5173 上的残留进程
             ├─ spawn python main.py             后端启动 → scan_all() 全量扫描
             ├─ spawn vite --host 0.0.0.0        前端 dev server
             ├─ 轮询等两个端口就绪
@@ -195,7 +195,7 @@ GPU 预检放后台线程是因为 `import torch` 要 1–2 秒，如果放在�
 **uvicorn 参数（V10.2 教训）**
 
 ```python
-uvicorn.run(app, host="0.0.0.0", port=8765, log_level="warning",
+uvicorn.run(app, host="0.0.0.0", port=18765, log_level="warning",
             timeout_keep_alive=30, limit_concurrency=50)
 # 注意：这里【没有】 limit_max_requests
 ```
@@ -1662,7 +1662,7 @@ IPC 链路：`React → ipcRenderer.send('lyric-update') → main.js → lyricWi
 
 **根因**：`startFrontend()` spawn 的 Vite 进程没了。前端所有 `/api` 请求都走 Vite proxy
 （`frontend/src/api.ts` 用相对路径 + `vite.config.ts` 的 proxy），代理一死 →
-渲染进程全部请求失败、`<audio>` 拉不到流。**后端 8765 一直是健康的**。
+渲染进程全部请求失败、`<audio>` 拉不到流。**后端 18765 一直是健康的**。
 
 **为什么当时查不出来**：两个子进程都是 `stdio: 'ignore'`，Electron 又是无窗口启动，
 `console.error` 没有落点，`desktop.log` 里只有 Python 的 DeprecationWarning。零线索。
@@ -1692,7 +1692,7 @@ setTimeout(() => { if (!quitting) startFrontend(); }, 2000);
 ```typescript
 // frontend/src/api.ts
 const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
-export const API_BASE = isElectron ? 'http://127.0.0.1:8765' : '';
+export const API_BASE = isElectron ? 'http://127.0.0.1:18765' : '';
 ```
 
 
@@ -1722,10 +1722,10 @@ export const API_BASE = isElectron ? 'http://127.0.0.1:8765' : '';
 **排查同类问题的最短路径**：
 
 ```bash
-netstat -ano | grep -E ":(8765|5173)\s+.*LISTENING"     # 谁在谁不在
-curl -s -m5 http://127.0.0.1:8765/api/status            # 直连后端，绕过 Vite
+netstat -ano | grep -E ":(18765|5173)\s+.*LISTENING"     # 谁在谁不在
+curl -s -m5 http://127.0.0.1:18765/api/status            # 直连后端，绕过 Vite
 curl -s -r 0-1023 -o /dev/null -w "%{http_code}\n" \
-     http://127.0.0.1:8765/api/stream/<song_id>         # 流媒体是否真能出字节
+     http://127.0.0.1:18765/api/stream/<song_id>         # 流媒体是否真能出字节
 ```
 
 ---
@@ -1841,7 +1841,7 @@ curl -s -r 0-1023 -o /dev/null -w "%{http_code}\n" \
 
 ```bash
 # 网页版（PC + 手机）
-start.bat                     # 后端 :8765 + 前端 :5173
+start.bat                     # 后端 :18765 + 前端 :5173
 
 # 桌面版（推荐，无终端窗口）
 双击桌面快捷方式「HaiZhe Music」
@@ -1903,7 +1903,7 @@ __fxEngine.debug
 |------|----------|
 | 启动后 0 首歌 | ① `backend/config.json` 的 `music_dir` 对不对 ② 目录里有没有顶层 `.mp3` ③ 后端日志有无 `启动完成，N 首歌就绪` |
 | 有歌无封面 | `backend/cache/covers/` 是否有对应 jpg；MP3 是否真有 APIC 帧 |
-| 端口被占 | `netstat -ano \| findstr 8765` → 手动 taskkill，或重启 Electron（会自动清场） |
+| 端口被占 | `netstat -ano \| findstr 18765` → 手动 taskkill，或重启 Electron（会自动清场） |
 | 效果面板提示"需要安装 audio-separator" | deps 目录是否可用；设置页点安装，或 `python backend/deps.py install stems` |
 | 高质量分离失败 | 先跑 `python backend/setup_stem_models.py`；确认有 NVIDIA GPU + CUDA 版 torch |
 | 打包版 `/api` 全挂 | 已知问题：`file://` 下相对路径失效，等 PyInstaller + electron-builder 链路打通 |

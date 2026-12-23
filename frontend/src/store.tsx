@@ -6,6 +6,7 @@ import { createContext, useContext, useReducer, useRef, useCallback, useEffect, 
 import type { Song, PlayerState, Stem } from './types';
 import { api } from './api';
 import { FxEngine } from './fx';
+import { isIdle, subscribeActive } from './power';
 
 type Action =
   | { type: 'SET_SONG'; song: Song }
@@ -273,8 +274,21 @@ export function PlayerProvider({ children }: { children: ReactNode }) {
     const now = performance.now();
     if (now - lastTimeDispatch.current >= TIME_THROTTLE_MS) {
       lastTimeDispatch.current = now;
-      dispatch({ type: 'SET_TIME', time: t });
+      // 省电模式（窗口失焦/最小化）：只更新 timeRef，不 dispatch → 整棵 React 树不再每 500ms 重渲染
+      if (!isIdle()) dispatch({ type: 'SET_TIME', time: t });
     }
+  }, []);
+
+  // 回到前台立即把跳过的时间同步回 React state（进度条/时间文字不滞后）
+  useEffect(() => {
+    const sync = () => {
+      const a = audioRef.current;
+      if (!a) return;
+      timeRef.current = a.currentTime;
+      dispatch({ type: 'SET_TIME', time: a.currentTime });
+    };
+    const un = subscribeActive(sync);
+    return () => { un(); };
   }, []);
 
   const handleDurationChange = useCallback((e: React.SyntheticEvent<HTMLAudioElement>) => {

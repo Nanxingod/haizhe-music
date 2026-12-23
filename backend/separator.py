@@ -14,6 +14,8 @@ GPU 加速（本机已装 CUDA 版 torch，Roformer 高质量模型自动走 GPU
               需先运行 backend/setup_stem_models.py 下载权重并打 PoPE 补丁）
 """
 
+import gc
+import importlib.util
 import json
 import hashlib
 import os
@@ -21,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -349,23 +352,34 @@ def _mix_instrumental(out_dir: Path) -> None:
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
+_gpu_probe_at = 0.0
+
+
 def has_gpu() -> bool:
-    """是否有可用的 CUDA GPU（torch CUDA 版）。延迟检测并缓存结果。"""
-    global _gpu_available
-    if _gpu_available is None:
+    """是否有可用的 CUDA GPU。
+
+    只在子进程探测 torch，绝不在长驻 Web 后端里 import torch：
+    torch/CUDA/cudnn 一旦被主进程加载，提交内存会长期占住，
+    即使没有真的做分离也一样。
+    """
+    global _gpu_available, _gpu_probe_at
+    now = time.time()
+    if _gpu_available is None or now - _gpu_probe_at > 120:
         try:
-            import torch
-            _gpu_available = torch.cuda.is_available()
+            _gpu_available = bool(deps.torch_state().get("cuda"))
         except Exception:
             _gpu_available = False
+        _gpu_probe_at = now
     return _gpu_available
 
 
 def is_available() -> bool:
+    """只探测包是否安装，不 import audio_separator（它会连带加载 torch）。"""
     try:
-        import audio_separator  # noqa: F401
+        if importlib.util.find_spec("audio_separator") is None:
+            return False
         return _ensure_ffmpeg()
-    except ImportError:
+    except Exception:
         return False
 
 
@@ -682,11 +696,24 @@ def start_separation(song_id: str, filepath: str, quality: str = "standard",
     return None
 
 
+def _release_separator() -> None:
+    """分离结束后的显式 GC：模型对象由调用方置空，这里清 Python + CUDA cache。"""
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    gc.collect()
+
+
 def _run(song_id: str, filepath: str, quality: str, out_dir: Path,
          mode: str = "2", reuse: bool = False,
          work_dir: Optional[Path] = None) -> None:
     if mode == "4":
         return _run_four(song_id, filepath, out_dir)
+    sep = None
     try:
         if not _ensure_ffmpeg():
             raise RuntimeError("ffmpeg 不可用（系统未安装且 imageio-ffmpeg 缺失）")
@@ -763,10 +790,14 @@ def _run(song_id: str, filepath: str, quality: str, out_dir: Path,
             shutil.rmtree(out_dir, ignore_errors=True)
         _set(song_id, status="error", error=str(e))
         print(f"[Stems] 分离失败 {song_id}: {e}")
+    finally:
+        sep = None
+        _release_separator()
 
 
 def _run_four(song_id: str, filepath: str, out_dir: Path) -> None:
     """四轨分离：Demucs v4 ft → drums / bass / other / vocals (+ 合成的 instrumental)"""
+    sep = None
     try:
         if not _ensure_ffmpeg():
             raise RuntimeError("ffmpeg 不可用（系统未安装且 imageio-ffmpeg 缺失）")
@@ -834,6 +865,9 @@ def _run_four(song_id: str, filepath: str, out_dir: Path) -> None:
         shutil.rmtree(out_dir, ignore_errors=True)
         _set(song_id, status="error", error=str(e), stage="")
         print(f"[Stems] 四轨失败 {song_id}: {e}")
+    finally:
+        sep = None
+        _release_separator()
 
 
 def stems_sig(song_id: str) -> Optional[str]:

@@ -6,7 +6,7 @@ const fs = require('fs');
 const http = require('http');
 
 const APP_ID = 'com.haizhe.music';
-const PORTS = [8765, 5173]; // 后端 / Vite
+const PORTS = [18765, 5173]; // 后端 / Vite
 
 // ⚡ V13.1: 子进程日志。之前 startBackend/startFrontend 都用 stdio:'ignore'，
 // python/vite 崩溃时 Electron 里只有 console.error，而应用是隐藏窗口启动的，
@@ -152,7 +152,7 @@ function killPortOccupants() {
       const pids = new Set();
       for (const line of stdout.split(/\r?\n/)) {
         const parts = line.trim().split(/\s+/);
-        // TCP  0.0.0.0:8765  0.0.0.0:0  LISTENING  12345
+        // TCP  0.0.0.0:18765  0.0.0.0:0  LISTENING  12345
         if (parts.length === 5 && parts[0] === 'TCP' && parts[3] === 'LISTENING') {
           const port = parseInt(parts[1].split(':').pop(), 10);
           if (PORTS.includes(port)) pids.add(parts[4]);
@@ -363,8 +363,26 @@ function createMainWindow() {
     } catch { /* 老版本不支持就算了 */ }
   }
 
+  // ⚡ V15.40: 失焦/最小化（打游戏时）2.5 秒后顺手触发一次 GC，释放临时 JS/位图对象；
+  // 渲染进程同时进入省电（停 rAF/CSS 动画、不 dispatch 时间），GPU 基本不再被唤醒。
+  let idleGcTimer = null;
+  const cancelIdleGc = () => { if (idleGcTimer) { clearTimeout(idleGcTimer); idleGcTimer = null; } };
+  const scheduleIdleGc = () => {
+    cancelIdleGc();
+    idleGcTimer = setTimeout(() => {
+      idleGcTimer = null;
+      if (mainWin && !mainWin.isDestroyed() && !mainWin.isFocused()) {
+        mainWin.webContents.executeJavaScript('window.gc && window.gc()').catch(() => {});
+      }
+    }, 2500);
+  };
+  mainWin.on('blur', scheduleIdleGc);
+  mainWin.on('focus', cancelIdleGc);
+  mainWin.on('restore', cancelIdleGc);
+
   mainWin.on('closed', () => {
     clearInterval(gcInterval);
+    cancelIdleGc();
     mainWin = null;
     // ⚡ V11: 主窗口关闭 = 退出应用。否则桌面歌词窗口（skipTaskbar、无关闭按钮）
     // 会让进程变成"无影僵尸"：界面上看起来已关闭，但单实例锁仍被占用，
@@ -565,7 +583,7 @@ ipcMain.on('lyric-show', () => {
 ipcMain.on('lyric-resize', (_e, h) => {
   if (!lyricWin || lyricWin.isDestroyed()) return;
   const b = lyricWin.getBounds();
-  const nh = Math.max(48, Math.min(260, Math.round(Number(h) || 0)));
+  const nh = Math.max(48, Math.min(480, Math.round(Number(h) || 0)));
   if (Math.abs(nh - b.height) < 2) return;
   const dy = Math.round((b.height - nh) / 2);
   lyricWin.setBounds({ x: b.x, y: b.y + dy, width: b.width, height: nh });
@@ -632,7 +650,7 @@ app.whenReady().then(async () => {
     // 超时不阻塞开窗 —— 页面加载有 did-fail-load 重试兜底。
     const viteReady = waitForUrl('http://localhost:5173', 20000, 500)
       .catch(err => console.error('[HaiZhe]', err.message));
-    const backendReady = waitForUrl('http://localhost:8765/api/status', 20000, 1000)
+    const backendReady = waitForUrl('http://localhost:18765/api/status', 20000, 1000)
       .catch(err => console.error('[HaiZhe]', err.message));
     await Promise.all([viteReady, backendReady]);
   }

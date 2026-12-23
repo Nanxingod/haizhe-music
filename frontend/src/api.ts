@@ -5,10 +5,10 @@ import type { Song, Artist, Lyrics, SearchResult, StemStatus, StemItem, StemQual
 // ⚡ V13.2: Electron 桌面端直连后端，不再依赖 Vite 的 proxy。
 // 起因是一次真实故障：Vite(5173) 进程意外退出后，渲染进程所有 /api 请求全部
 // "Failed to fetch"、<audio> 也拉不到流 —— 界面还开着但音乐不播，看着像死机。
-// 桌面端页面本来就在本机，直连 127.0.0.1:8765 最稳；后端 CORS 允许所有来源。
+// 桌面端页面本来就在本机，直连 127.0.0.1:18765 最稳；后端 CORS 允许所有来源。
 // 网页版（含手机同 WiFi 访问）仍走相对路径，由 Vite proxy 转发到后端。
 const isElectron = typeof window !== 'undefined' && !!(window as any).electronAPI;
-export const API_BASE = isElectron ? 'http://127.0.0.1:8765' : '';
+export const API_BASE = isElectron ? 'http://127.0.0.1:18765' : '';
 const BASE = API_BASE;
 
 async function fetchJSON<T>(url: string, signal?: AbortSignal): Promise<T> {
@@ -66,6 +66,19 @@ export const api = {
       `${BASE}/api/artist-info?name=${encodeURIComponent(name)}${refresh ? '&refresh=1' : ''}`),
 
   getLyrics: (id: string) => fetchJSON<Lyrics>(`${BASE}/api/lyrics/${id}`),
+
+  // V15.39: 逐字歌词（LX 本地只读缓存 → QQ/酷狗/网易云；只写 海蜇缓存/逐字歌词）
+  wordLyricsStats: () => fetchJSON<{ total: number; cached: number; missing: number; lx_available: boolean }>(
+    `${BASE}/api/word-lyrics/stats`),
+  fetchWordLyrics: (id: string, force = false) =>
+    postJSON<{ ok: boolean; cached?: boolean; source?: string; lines?: number; message?: string }>(
+      `${BASE}/api/word-lyrics/fetch/${id}${force ? '?force=true' : ''}`),
+  fillWordLyrics: (limit = 10, force = false) =>
+    postJSON<{
+      checked: number; filled: number; failed: number; remaining: number;
+      by_source: Record<string, number>;
+      stats: { total: number; cached: number; missing: number; lx_available: boolean };
+    }>(`${BASE}/api/word-lyrics/fill`, { limit, force }),
 
   getCacheOverview: () => fetchJSON<{
     root: string; total_mb: number;

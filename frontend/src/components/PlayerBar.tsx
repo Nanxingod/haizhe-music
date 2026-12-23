@@ -9,6 +9,7 @@ import { CoverThumbnail } from './Sidebar';
 import { FxPanel } from './FxPanel';
 import { MelodyPanel } from './MelodyPanel';
 import { isPipLocked, setPipLocked } from '../pipLock';
+import { useIdle } from '../power';
 import { useLibrary } from '../libraryStore';
 import { SongMenu } from './SongMenu';
 import { RelinkPanel } from './RelinkPanel';
@@ -66,6 +67,7 @@ function readPipSkin() {
 function readPipCfg() {
   return {
     skin: readPipSkin(),
+    layout: localStorage.getItem('haizhe-pip-layout') || 'classic',
     bgDark: Number(localStorage.getItem('haizhe-pip-bg') || 0.75),
     color: localStorage.getItem('haizhe-pip-color') || '#ff9eaf',
     fontSize: Number(localStorage.getItem('haizhe-pip-size') || 20),
@@ -131,6 +133,7 @@ export function PlayerBar() {
   const [fs, setFs] = useState(false);
   const [lyrics, setLyrics] = useState<Lyrics | null>(null);
   const [lyricLoading, setLyricLoading] = useState(false);
+  const [wordRev, setWordRev] = useState(0);   // 后台补到逐字歌词后 +1，触发歌词重载
   const [pipOn, setPipOn] = useState(false);
   const [pipLocked, setPipLockedState] = useState(isPipLocked);
   const [fxOn, setFxOn] = useState(false);
@@ -146,42 +149,69 @@ export function PlayerBar() {
   const artistRef = useRef<HTMLParagraphElement>(null);
   const fxBtnRef = useRef<HTMLButtonElement>(null); // 音效面板锚点（面板中心对此按钮居中）
 
+  const idle = useIdle();
+
   // 播放器进度条：store 的 currentTime 被节流到 500ms（2Hz），直接用会跳格。
   // 这里用 RAF 读 audio.currentTime，只更新视觉填充，不触发 React 重渲染。
+  // ⚡ V15.40: 暂停、失焦/最小化（省电）时不跑 RAF，只在状态变化时画一帧。
+  const paintFill = () => {
+    const a = document.querySelector('audio');
+    const el = smoothFillRef.current;
+    if (a && el && a.duration > 0) {
+      el.style.width = `${Math.min(100, Math.max(0, (a.currentTime / a.duration) * 100))}%`;
+    }
+  };
+  useEffect(() => { paintFill(); }, [currentTime, currentSong?.id, duration]);
   useEffect(() => {
+    paintFill();
+    if (idle || !isPlaying) return;
     let raf = 0;
     const tick = () => {
-      const a = document.querySelector('audio');
-      const el = smoothFillRef.current;
-      if (a && el && a.duration > 0) {
-        el.style.width = `${Math.min(100, Math.max(0, (a.currentTime / a.duration) * 100))}%`;
-      }
+      paintFill();
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [idle, isPlaying, currentSong?.id]);
 
   // 切歌重置
   useEffect(() => { setLyrics(null); setLinkOn(null); setMelodyOn(false); }, [currentSong?.id]);
 
+  // V15.39: 后台确保当前歌曲有逐字歌词缓存（已缓存则秒回，不阻塞界面）
+  useEffect(() => {
+    const song = currentSong;
+    if (!song?.id) return;
+    let cancelled = false;
+    api.fetchWordLyrics(song.id).then(r => {
+      if (!cancelled && r.ok && !r.cached) setWordRev(v => v + 1);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [currentSong?.id]);
+
   // 全屏加载歌词
   useEffect(() => {
-    if (!fs || !currentSong?.has_lrc) return;
+    if (!fs || !currentSong) return;
+    let cancelled = false;
     setLyricLoading(true);
-    api.getLyrics(currentSong.id).then(setLyrics).catch(() => setLyrics(null)).finally(() => setLyricLoading(false));
-  }, [fs, currentSong?.id]);
+    api.getLyrics(currentSong.id)
+      .then(l => { if (!cancelled) setLyrics(l); })
+      .catch(() => { if (!cancelled) setLyrics(null); })
+      .finally(() => { if (!cancelled) setLyricLoading(false); });
+    return () => { cancelled = true; };
+  }, [fs, currentSong?.id, wordRev]);
 
   // PiP/桌面歌词更新循环 — 改用全局 timeRef（零渲染开销）
   const songRef = useRef(currentSong);
   songRef.current = currentSong;
+  const playingRef = useRef(isPlaying);
+  playingRef.current = isPlaying;
 
   useEffect(() => {
     if (!pipOn) { pipClose(); return; }
-    if (!currentSong?.has_lrc) return;
 
     let cancelled = false;
     let lyricsCache: Lyrics | null = null;
+    let lastTry = 0;
     const isElectron = !!(window as any).electronAPI;
 
     let cachedCfg = '';
@@ -189,16 +219,34 @@ export function PlayerBar() {
       if (cancelled) return;
       if (!isElectron && (!pipWin || pipWin.closed)) return;
       const song = songRef.current;
-      if (!song?.has_lrc) return;
+      if (!song?.id) return;
       try {
-        if (!lyricsCache) lyricsCache = await api.getLyrics(song.id);
+        if (!lyricsCache) {
+          const now = Date.now();
+          if (now - lastTry < 4000) return;   // 没歌词时别每 400ms 打一次接口
+          lastTry = now;
+          lyricsCache = await api.getLyrics(song.id);
+        }
         const idx = lyricsCache.lines.findLastIndex(l => l.time <= timeRef.current);
         const cur = lyricsCache?.lines[idx] || null;
         const nxt = lyricsCache && idx >= 0 && idx < lyricsCache.lines.length - 1 ? lyricsCache.lines[idx + 1] : null;
         // 再往后一句：滚动动画需要它在下方已经渲染好，才能"滑上来"而不是"跳出来"
         const nxt2 = lyricsCache && idx >= 0 && idx < lyricsCache.lines.length - 2 ? lyricsCache.lines[idx + 2] : null;
+        // 多行桌面歌词需要上下文：前 3 句 + 后 4 句（离当前越远越靠外）
+        const lines = lyricsCache ? lyricsCache.lines : [];
+        const before = idx >= 0
+          ? [1, 2, 3].map(k => lines[idx - k]?.text || '')
+          : [];
+        const after = idx >= 0
+          ? [1, 2, 3, 4].map(k => lines[idx + k]?.text || '')
+          : [];
         if (isElectron) {
-          (window as any).electronAPI.lyricUpdate({ idx, text: cur?.text || '♪', next: nxt?.text || '', next2: nxt2?.text || '' });
+          (window as any).electronAPI.lyricUpdate({
+            idx, text: cur?.text || '♪', next: nxt?.text || '', next2: nxt2?.text || '', before, after,
+            words: cur?.words || null,
+            time: timeRef.current,
+            playing: playingRef.current,
+          });
           // ⚡ 只在配置真正变化时才发送 IPC（避免每 400ms 触发歌词窗口样式重算）
           const cfgStr = JSON.stringify(readPipCfg());
           if (cfgStr !== cachedCfg) {
@@ -215,7 +263,7 @@ export function PlayerBar() {
     const timer = setInterval(tick, 400);
 
     return () => { cancelled = true; clearInterval(timer); };
-  }, [pipOn, currentSong?.id]); // 移除了 currentTime 依赖
+  }, [pipOn, currentSong?.id, wordRev]); // 移除了 currentTime 依赖
 
 
 
@@ -450,6 +498,62 @@ export function PlayerBar() {
   );
 }
 
+/** 逐字歌词：直接读 audio.currentTime 做逐字染色（不依赖 React 500ms 节流） */
+function KaraokeLine({ line }: { line: import('../types').LyricsLine }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const words = line.words || [];
+  const idle = useIdle();
+  useEffect(() => {
+    let raf = 0;
+    const segs = ref.current
+      ? Array.from(ref.current.querySelectorAll<HTMLSpanElement>('.kw'))
+      : [];
+    const paint = () => {
+      const a = document.querySelector('audio');
+      const t = a ? a.currentTime : 0;
+      for (const el of segs) {
+        const st = Number(el.dataset.t || 0);
+        const du = Number(el.dataset.d || 0);
+        let cls = 'kw';
+        if (t >= st + du) cls = 'kw sung';
+        else if (t >= st) cls = 'kw cur';
+        if (el.className !== cls) el.className = cls;
+        if (cls === 'kw cur') {
+          const p = du > 0 ? Math.max(0, Math.min(1, (t - st) / du)) : 0;
+          el.style.setProperty('--p', p.toFixed(3));
+        }
+      }
+    };
+    const audio = document.querySelector('audio');
+    const stop = () => { if (raf) { cancelAnimationFrame(raf); raf = 0; } };
+    const tick = () => {
+      paint();
+      // 暂停或省电时不再每帧空转；播放/切回前台由事件或 idle 变化重新启动
+      if (!idle && audio && !audio.paused) raf = requestAnimationFrame(tick);
+      else raf = 0;
+    };
+    const start = () => { stop(); tick(); };
+    const onSeek = () => paint();
+    audio?.addEventListener('play', start);
+    audio?.addEventListener('pause', stop);
+    audio?.addEventListener('seeked', onSeek);
+    start();
+    return () => {
+      stop();
+      audio?.removeEventListener('play', start);
+      audio?.removeEventListener('pause', stop);
+      audio?.removeEventListener('seeked', onSeek);
+    };
+  }, [line, idle]);
+  return (
+    <span ref={ref} className="line-text">
+      {words.map((w, i) => (
+        <span key={i} className="kw" data-t={w.t} data-d={w.d}>{w.text}</span>
+      ))}
+    </span>
+  );
+}
+
 /* ═══════════════ 全屏播放（自动滚动歌词居中） ═══════════════ */
 function FSPlayer({ song, lyrics, loading, cur, dur, pct, playing, vol, mode,
   onClose, onProgress, onTogglePlay, onPrev, onNext, onVolume, onToggleMute, onCycleMode,
@@ -535,7 +639,9 @@ function FSPlayer({ song, lyrics, loading, cur, dur, pct, playing, vol, mode,
               <p key={i}
                 className={`lyrics-line py-2 px-3 rounded-lg transition-all duration-300 cursor-pointer ${i === activeIdx ? 'active' : 'inactive'}`}
                 data-time={line.time} onClick={handleLyricClick}>
-                {line.text || '\u266A'}
+                {i === activeIdx && line.words && line.words.length > 0
+                  ? <KaraokeLine line={line} />
+                  : (line.text || '\u266A')}
               </p>
             ))}
           </div>

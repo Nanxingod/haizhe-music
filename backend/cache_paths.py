@@ -15,7 +15,7 @@ import scanner
 
 ROOT_NAME = "海蜇缓存"
 _lock = threading.Lock()
-NAMES = ("人声分离", "旋律", "乐手团", "曲库分析", "歌手简介", "相关视频")
+NAMES = ("人声分离", "旋律", "乐手团", "曲库分析", "歌手简介", "相关视频", "逐字歌词")
 
 
 def root() -> Path:

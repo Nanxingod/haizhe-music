@@ -84,7 +84,7 @@
 │    │  └──────┘ └──────┘ └───────────────┘   │     │
 │    └────────────────┬───────────────────────┘     │
 └─────────────────────┼─────────────────────────────┘
-                      │ HTTP (localhost:8765)
+                      │ HTTP (localhost:18765)
 ┌─────────────────────┼─────────────────────────────┐
 │           ┌─────────▼──────────────────────┐      │
 │           │   FastAPI (Python)              │      │
@@ -385,7 +385,7 @@ music-player/
 ├── electron-builder.yml       # 打包配置
 │
 ├── backend/
-│   ├── main.py                # FastAPI 服务 (端口 8765)
+│   ├── main.py                # FastAPI 服务 (端口 18765)
 │   ├── scanner.py             # MP3 扫描 · ID3 解析 · 封面预提取 · 拼音索引
 │   ├── lyrics.py              # LRC 歌词解析
 │   ├── library.py             # 收藏 / 歌单 / 最近播放（<音乐目录>/播放数据.json）
@@ -710,7 +710,7 @@ npx electron-builder --win --x64
 |------|------|------|
 | 双击快捷方式总弹终端，关终端 = 杀应用 | VBS 误用批处理语法 `%~dp0`（VBS 不展开）；VBS 内 UTF-8 中文注释被 wscript 按 GBK 解析出错 | VBS 改纯 ASCII；快捷方式指向 `wscript.exe` |
 | 任务栏显示 Electron 官方图标 | 缺 AppUserModelID | `icon` + `setAppUserModelId('com.haizhe.music')` |
-| 退出后 8765/5173 端口仍被占 | `shell:true` 的 `kill()` 只杀 cmd 壳，python/vite 变孤儿 | 同步 `taskkill /T /F` 杀进程树 |
+| 退出后 18765/5173 端口仍被占 | `shell:true` 的 `kill()` 只杀 cmd 壳，python/vite 变孤儿 | 同步 `taskkill /T /F` 杀进程树 |
 | 重复启动开多个窗口 | 无单实例锁 | `requestSingleInstanceLock()` + 聚焦已有窗口 |
 
 ### 音效与音轨（V12）

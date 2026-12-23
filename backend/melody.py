@@ -13,7 +13,10 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -384,10 +387,10 @@ def get(song_id: str, filepath: str, title: str,
         return _analyze(song_id, filepath, title, lrc_path, has_vocals)
 
 
-def _analyze(song_id: str, filepath: str, title: str,
-             lrc_path: str | None, has_vocals: bool,
-             audio_path: str | None = None, cache_path: Path | None = None,
-             source: str = "vocals") -> dict:
+def _analyze_local(song_id: str, filepath: str, title: str,
+                   lrc_path: str | None, has_vocals: bool,
+                   audio_path: str | None = None, cache_path: Path | None = None,
+                   source: str = "vocals") -> dict:
     # 缺 librosa 时直接告诉前端"去装组件"，别让用户看到 500
     miss = deps_mod.missing("melody")
     if miss:
@@ -441,6 +444,98 @@ def _analyze(song_id: str, filepath: str, title: str,
         print(f"[Melody] 分析失败 {title}: {e}")
         return {"status": "error", "message": str(e), "cached": False,
                 "has_vocals": has_vocals, "notes": [], "lines": []}
+
+
+# ── CREPE worker：torch/CUDA 不进入 Web 后端 ─────────────────────
+# 为什么：torch/CUDA/cudnn 一旦在长驻后端里 import，提交内存会长期占住；
+# Python GC 回收不了 native DLL/CUDA context。worker 空闲 60 秒会退出，
+# 由操作系统回收全部 torch 内存；主后端始终不 import torch。
+_WORKER: subprocess.Popen | None = None
+_WORKER_LOG = None
+_WORKER_LOCK = threading.Lock()
+_WORKER_IDLE = 60
+
+
+def _worker_stop() -> None:
+    global _WORKER, _WORKER_LOG
+    if _WORKER is not None:
+        try:
+            _WORKER.terminate()
+            _WORKER.wait(timeout=3)
+        except Exception:
+            try:
+                _WORKER.kill()
+            except Exception:
+                pass
+        _WORKER = None
+    if _WORKER_LOG is not None:
+        try:
+            _WORKER_LOG.close()
+        except Exception:
+            pass
+        _WORKER_LOG = None
+
+
+def _worker_start() -> None:
+    global _WORKER, _WORKER_LOG
+    log_dir = Path(__file__).parent / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    _WORKER_LOG = open(log_dir / "melody-worker.log", "ab", buffering=0)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    _WORKER = subprocess.Popen(
+        [sys.executable, "-u", str(Path(__file__).parent / "melody_worker.py")],
+        cwd=str(Path(__file__).parent),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=_WORKER_LOG,
+        text=True, encoding="utf-8", errors="replace",
+        creationflags=flags,
+    )
+
+
+def _worker_request(req: dict) -> dict:
+    """把一次完整 melody 分析交给 worker；主进程不碰 torch。"""
+    global _WORKER
+    with _WORKER_LOCK:
+        for attempt in range(2):
+            try:
+                if _WORKER is None or _WORKER.poll() is not None:
+                    _worker_stop()
+                    _worker_start()
+                assert _WORKER is not None and _WORKER.stdin and _WORKER.stdout
+                _WORKER.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+                _WORKER.stdin.flush()
+                line = _WORKER.stdout.readline()
+                if not line:
+                    raise RuntimeError("melody worker 已退出")
+                data = json.loads(line)
+                if not data.get("ok"):
+                    raise RuntimeError(data.get("error") or "melody worker 失败")
+                return data["result"]
+            except Exception as e:
+                _worker_stop()
+                if attempt == 1:
+                    return {
+                        "status": "error", "message": str(e), "cached": False,
+                        "has_vocals": bool(req.get("has_vocals")),
+                        "notes": [], "lines": [],
+                    }
+        return {"status": "error", "message": "melody worker 不可用",
+                "cached": False, "notes": [], "lines": []}
+
+
+atexit.register(_worker_stop)
+
+
+def _analyze(song_id: str, filepath: str, title: str,
+             lrc_path: str | None, has_vocals: bool,
+             audio_path: str | None = None, cache_path: Path | None = None,
+             source: str = "vocals") -> dict:
+    return _worker_request({
+        "song_id": song_id, "filepath": filepath, "title": title,
+        "lrc_path": lrc_path, "has_vocals": bool(has_vocals),
+        "audio_path": audio_path,
+        "cache_path": str(cache_path) if cache_path else None,
+        "source": source,
+    })
 
 
 def clear_cache() -> None:

@@ -66,16 +66,57 @@ export class FxEngine {
         const audio = this.audio;
         if (!audio) return false;
         const ctx = new AudioContext();
-        const srcNode = ctx.createMediaElementSource(audio);
-        const stretch = await SignalsmithStretch(ctx);
-        stretch.connect(ctx.destination);
+        // 先创建并恢复 AudioContext，再加载 Stretch；此时还没有改道 audio，
+        // 加载期间原曲继续走浏览器原生输出，不会静音。
+        ctx.resume().catch(() => {});
+        let stretch: StretchNode;
+        try {
+          stretch = await SignalsmithStretch(ctx);
+        } catch (e) {
+          try { await ctx.close(); } catch {}
+          throw e;
+        }
+        if (!this.audio || this.audio !== audio) {
+          try { await ctx.close(); } catch {}
+          return false;
+        }
+        // 不可逆改道前必须确认 context 真的在跑；suspended 的 context 会吞掉全部声音。
+        if (ctx.state !== 'running') {
+          try {
+            await Promise.race([
+              ctx.resume(),
+              new Promise((_, reject) => setTimeout(() => reject(new Error('AudioContext resume timeout')), 1500)),
+            ]);
+          } catch {}
+        }
+        if (ctx.state !== 'running') {
+          try { await ctx.close(); } catch {}
+          throw new Error('AudioContext 未能进入 running 状态');
+        }
+        let srcNode: MediaElementAudioSourceNode;
+        try {
+          // 最后一步才不可逆改道；Stretch 已就绪，改道后立刻接 destination。
+          srcNode = ctx.createMediaElementSource(audio);
+        } catch (e) {
+          try { await ctx.close(); } catch {}
+          throw e;
+        }
+        try { stretch.connect(ctx.destination); } catch {}
         this.ctx = ctx;
         this.srcNode = srcNode;
         this.stretch = stretch;
+        this.bypass = this.params.semitones === 0;
         this.route(); // 按当前 bypass 状态接线
+        void ctx.resume().catch(() => {});
         emitFx({ loading: false, ready: true });
         return true;
       } catch (err) {
+        // 如果已经走到改道但后续失败，至少恢复到直通，绝不留下“进度在走、声音没了”的孤儿节点。
+        if (this.ctx && this.srcNode) {
+          this.bypass = true;
+          this.route();
+          this.resume();
+        }
         console.warn('[Fx] Signalsmith Stretch 管线初始化失败，移调不可用（倍速/小黄人不受影响）:', err);
         emitFx({ loading: false, error: '音频管线初始化失败' });
         return false;
@@ -132,8 +173,18 @@ export class FxEngine {
         // 竞态防护：图建好时用户可能已把移调归零
         if (this.params.semitones === 0) return;
         if (this.bypass) { this.bypass = false; this.route(); }
-        // schedule 平滑调度移调；active:true 必须显式传（false 时输出静音而非直通）
-        this.stretch.schedule({ semitones: this.params.semitones, active: true }).catch?.(() => {});
+        // schedule 平滑调度移调；active:true 必须显式传（false 时输出静音而非直通）。
+        // schedule 可能同步抛错/返回 undefined/Promise reject；任何失败都立即退回直通，
+        // 避免“已经改道到 Stretch 但没激活”造成整机静音。
+        try {
+          const ret: any = this.stretch.schedule({ semitones: this.params.semitones, active: true });
+          if (ret && typeof ret.catch === 'function') {
+            ret.catch(() => { this.bypass = true; this.route(); });
+          }
+        } catch {
+          this.bypass = true;
+          this.route();
+        }
         this.resume();
       });
     } else if (this.ctx && !this.bypass) {
